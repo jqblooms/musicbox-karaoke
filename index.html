@@ -7,7 +7,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>musicbox karaoke</title>
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1794362226063">
+<link rel="stylesheet" href="style.css?v=1794969584646">
 </head>
 <body>
   <!-- the lock: the songs are encrypted; the password unlocks them here, in the browser -->
@@ -112,6 +112,7 @@
           <button id="playBtn" class="btn round" title="Play / pause (Space)">&#9654;</button>
           <button id="nextBtn" class="btn round" title="Next song (N)">&#9197;</button>
           <div class="now"><b id="nowTitle">Nothing playing</b><span id="nowArtist"></span></div>
+          <button id="saveBtn" class="btn round" title="Save this song to a playlist">&#9734;</button>
           <button id="muteBtn" class="btn round" title="Mute (M)">&#128266;</button>
           <input id="vol" class="vol" type="range" min="0" max="100" step="1" title="Volume (Up / Down)">
           <label class="switch-row" title="Child-friendly: songs with swearing or explicit words are hidden"><span>Child-friendly</span><input id="kidsSw" type="checkbox" class="switch"></label>
@@ -126,16 +127,16 @@
           <img id="qr" alt="QR code for the songbook">
           <div><b>Add songs from your phone</b><span id="sbStatus">Connecting…</span></div>
         </a>
-        <div class="side-bar"><b>Up next</b><span><button id="tonightBtn" class="btn small" title="Tonight's top singers">Top singers</button> <button id="shuffleBtn" class="btn small" title="New suggestions">New picks</button></span></div>
+        <div class="side-bar"><b>Up next</b><span><button id="plBtn" class="btn small" title="Your playlists on this device">Playlists</button> <button id="tonightBtn" class="btn small" title="Tonight's top singers">Top singers</button> <button id="shuffleBtn" class="btn small" title="New suggestions">New picks</button></span></div>
         <div id="upnext" class="list"></div>
       </aside>
     </main>
   </section>
 
-  <script src="chart.js?v=1794362226063"></script>
-  <script src="draw.js?v=1794362226063"></script>
-  <script src="recommend.js?v=1794362226063"></script>
-  <script src="common.js?v=1794362226063"></script>
-  <script src="app.js?v=1794362226063"></script>
+  <script src="chart.js?v=1794969584646"></script>
+  <script src="draw.js?v=1794969584646"></script>
+  <script src="recommend.js?v=1794969584646"></script>
+  <script src="common.js?v=1794969584646"></script>
+  <script src="app.js?v=1794969584646"></script>
 </body>
 </html>

@@ -20,7 +20,7 @@ function toast(text) {
   toastTimer = setTimeout(() => (t.hidden = true), 2500);
 }
 
-function row(s, { tag, onClick, button } = {}) {
+function row(s, { tag, onClick, button, save } = {}) {
   const r = el("div", "row");
   const img = el("img");
   img.loading = "lazy";
@@ -31,6 +31,14 @@ function row(s, { tag, onClick, button } = {}) {
   if (tag) t.appendChild(el("span", "tag", tag));
   txt.append(t, el("div", "a", s.artist));
   r.append(img, txt);
+  if (save) {
+    /* ☆: save to one of this phone's playlists */
+    const p = el("button", "mini", "☆");
+    p.type = "button";
+    p.title = "Save to a playlist";
+    p.addEventListener("click", (e) => (e.stopPropagation(), saveToPlaylist(s, toast)));
+    r.appendChild(p);
+  }
   if (button) {
     const b = el("button", "mini", button.label);
     b.title = button.title;
@@ -96,7 +104,7 @@ async function pick(s) {
 function paintResults() {
   const q = $("q").value.trim();
   const res = q ? MbxRecommend.search(songs, q, 40).filter(ytOf) : [];
-  $("results").replaceChildren(...res.map((s) => row(s, { onClick: () => pick(s), button: { label: "+", title: "Add to the queue", run: () => pick(s) } })));
+  $("results").replaceChildren(...res.map((s) => row(s, { onClick: () => pick(s), save: true, button: { label: "+", title: "Add to the queue", run: () => pick(s) } })));
   if (q && !res.length) $("results").appendChild(el("div", "empty", "No songs match"));
 }
 $("q").addEventListener("input", paintResults);
@@ -142,13 +150,36 @@ function paintBrowse() {
     return b;
   }));
   const rows = browseSongs();
-  $("browseList").replaceChildren(...rows.slice(0, browseN).map((s) => row(s, { onClick: () => pick(s), button: { label: "+", title: "Add to the queue", run: () => pick(s) } })));
+  $("browseList").replaceChildren(...rows.slice(0, browseN).map((s) => row(s, { onClick: () => pick(s), save: true, button: { label: "+", title: "Add to the queue", run: () => pick(s) } })));
   $("browseMore").hidden = rows.length <= browseN;
 }
 $("browseMore").addEventListener("click", () => {
   browseN += 25;
   paintBrowse();
 });
+
+/* ------------------------------------------------------------------ this phone's playlists */
+/* the whole playlist into the screen's queue, in its order (turns still alternate between people) */
+async function pickMany(list) {
+  if (!fb) return toast("Not connected yet");
+  store("mbxName", myName());
+  const { db, database } = fb;
+  try {
+    for (const s of list.slice(0, 50))
+      await db.push(db.ref(database, path + "/queue"), { id: s.id, title: s.title.slice(0, 200), artist: s.artist.slice(0, 200), name: myName() || "Guest", by: fb.uid, at: db.serverTimestamp() });
+    toast(`Added ${Math.min(list.length, 50)} songs`);
+  } catch (e) {
+    toast("Couldn't add them: " + e.message);
+  }
+}
+function paintPlaylistBtn() {
+  const n = Playlists.all().length;
+  $("plBtn").textContent = n ? `My playlists (${n})` : "My playlists";
+}
+$("plBtn").addEventListener("click", () => openPlaylists({ queue: (s) => pick(s), queueAll: (list) => pickMany(list) }));
+/* the count on the button: refreshed whenever a playlist sheet closes */
+new MutationObserver(paintPlaylistBtn).observe(document.body, { childList: true });
+paintPlaylistBtn();
 $("q").addEventListener("input", paintBrowse);
 $("q").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("results").querySelector(".row")?.click();
@@ -287,9 +318,9 @@ function lyricsDraw() {
   const ctx = c.getContext("2d"), t = songTime();
   ctx.clearRect(0, 0, W, H);
   if (t == null || !play || play.id !== view.id) return;
-  /* sized so the lyrics bar fills the panel */
-  const u = H / (view.song.tracks.length > 1 ? 300 : 240);
-  MbxDraw.render(ctx, { song: view.song, offset: 0, t, dur: 0, W, H, u, lift: 0, notes: false, map: false, st: view.st });
+  /* the phone layout: lines wrap so they stay big; full screen also shows the notes when tall */
+  const full = $("lyricsPanel").classList.contains("full");
+  MbxDraw.renderPhone(ctx, { song: view.song, t, x: 0, y: 0, w: W, h: H, scale: full ? lyrScale : 1, notes: full });
 }
 $("lyricsHide").addEventListener("click", () => {
   lyricsOn = false;
@@ -462,7 +493,8 @@ $("lyrBigger").addEventListener("click", () => lyrSize(0.15));
 applyLyrScale();
 function setFull(on) {
   $("lyricsPanel").classList.toggle("full", on);
-  $("lyrFull").textContent = on ? "Exit full screen" : "Full screen";
+  document.body.classList.toggle("lyrics-full", on); /* the page behind doesn't scroll */
+  $("lyrFull").textContent = on ? "Exit" : "Full screen";
 }
 $("lyrFull").addEventListener("click", () => {
   const on = !$("lyricsPanel").classList.contains("full");

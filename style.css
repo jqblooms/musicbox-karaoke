@@ -137,6 +137,44 @@ body { font: 15px var(--font); color: #000; background: #c5ccd4 repeating-linear
   .switch-row span { display: none; }
 }
 
+/* ------------------------------------------------------------------ the screen on a phone
+ * Upright, the stage is taller than the video: the video along the top, the lyrics big below it
+ * (app.js adds .portrait when the stage is taller than 4:3, in full screen too). */
+.stage.portrait .yt { bottom: auto; height: auto; aspect-ratio: 16 / 9; }
+.stage.portrait .map-hit { display: none; }
+.stage.portrait .chips { left: 8px; top: 8px; gap: 5px; }
+.stage.portrait .chip { min-width: 0; padding: 3px 10px 3px 3px; font-size: 13px; gap: 7px; }
+.stage.portrait .chip .dot { width: 22px; height: 22px; }
+.stage.portrait .chip .pts { font-size: 15px; }
+/* full screen where the phone can't do it (iPhone): the stage fills the window */
+.stage.fake { position: fixed; inset: 0; z-index: 100; width: 100vw; height: 100vh; height: 100dvh; max-height: none; aspect-ratio: auto; border: 0; border-radius: 0; box-shadow: none; }
+body.stage-full { overflow: hidden; }
+.stage.fs .fsbar { bottom: max(16px, env(safe-area-inset-bottom)); }
+@media (max-width: 600px) {
+  body:not(.tv) .main { padding: 8px; gap: 8px; }
+  body:not(.tv) .stage { aspect-ratio: 3 / 4; max-height: 72vh; max-height: 72dvh; }
+  body:not(.tv) .stage.fs { max-height: none; }
+  /* the welcome: a few picks that fit, no scrolling inside the video box (Up next is below) */
+  .welcome { justify-content: flex-start; padding: 16px 12px; }
+  .welcome h2 { font-size: 21px; }
+  .welcome p { margin-bottom: 10px; font-size: 14px; }
+  .picks { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .pick:nth-child(n + 5) { display: none; }
+  /* the controls: the song on top; play, next, mute ... skip ad, full screen; then the three
+   * switches, labelled, side by side */
+  .controls { gap: 8px; padding: 8px; }
+  .controls .now { order: -1; flex-basis: 100%; }
+  .controls .vol { display: none; }
+  .controls #skipAdBtn { margin-left: auto; }
+  .controls .switch-row { order: 2; flex: 1 1 28%; flex-direction: column; align-items: center; gap: 3px; font-size: 12px;
+    padding-top: 8px; border-top: 1px solid #e3e6eb; }
+  .controls .switch-row span { display: block; white-space: nowrap; }
+  .fs-qr { width: 84px; height: 84px; right: 10px; top: 10px; }
+  .fsbar { gap: 8px; padding: 6px 10px; }
+  .side { min-height: 0; }
+  .sb img { width: 72px; height: 72px; }
+}
+
 /* ------------------------------------------------------------------ the songbook (phones) */
 .sbapp { min-height: 100%; display: flex; flex-direction: column; }
 .sbapp .nav { position: sticky; top: 0; z-index: 10; justify-content: space-between; }
@@ -340,9 +378,15 @@ body.tv .act { font-size: 20px; }
 .lyr-tools .btn, .lyr-timing .btn { width: auto; flex: 1; }
 .lyr-timing span { color: #4c566c; font-weight: bold; font-size: 13px; }
 .lyr-timing b { min-width: 76px; text-align: center; color: #2c3d55; font-size: 13px; }
-.sing-panel.full { position: fixed; inset: 0; z-index: 45; margin: 0; border-radius: 0; display: flex; flex-direction: column; justify-content: center; background: #0b0d12; padding: 16px; }
-.sing-panel.full .lyrics-canvas { height: 62vh !important; }
+/* full screen: the lyrics fill the phone, the buttons in a strip at the bottom (clear of the notch) */
+.sing-panel.full { position: fixed; inset: 0; z-index: 45; margin: 0; border: 0; border-radius: 0; display: flex; flex-direction: column; gap: 8px; background: #0b0d12;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+.sing-panel.full .lyrics-canvas { flex: 1; min-height: 0; height: auto !important; margin: 0; }
+.sing-panel.full .lyr-tools, .sing-panel.full .lyr-timing { margin: 0; flex: none; }
+.sing-panel.full #lyricsHide { display: none; }
 .sing-panel.full .lyr-timing span, .sing-panel.full .lyr-timing b { color: #c9d1dd; }
+@media (orientation: landscape) and (max-height: 500px) { .sing-panel.full .lyr-timing { display: none; } }
+body.lyrics-full { overflow: hidden; }
 .install-row { padding: 8px; }
 .install-row .btn { width: 100%; }
 .duet-people { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
@@ -352,3 +396,22 @@ body.tv .act { font-size: 20px; }
 .tonight-row .rank.r2 { background: linear-gradient(#f1f3f6, #a9b0ba); color: #3a414c; }
 .tonight-row .rank.r3 { background: linear-gradient(#f0c08f, #b5743a); color: #4b2a0c; }
 .tonight-row .pts { font-weight: bold; color: #1c62de; font-variant-numeric: tabular-nums; margin-left: auto; padding-left: 8px; }
+
+/* ------------------------------------------------------------------ playlists (both pages) */
+.pl-sheet { z-index: 120; }
+.pl-card { width: min(440px, 100%); max-height: min(86vh, 640px); padding: 0; gap: 0; overflow: hidden; text-align: left; }
+.pl-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px 10px 16px;
+  background: linear-gradient(#b0bccd, #889bb3 50%, #8195af 50%, #6d84a2); border-bottom: 1px solid #2d3642; }
+.pl-card .pl-head b { color: #fff; font-size: 18px; text-shadow: 0 -1px 0 rgba(0,0,0,.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-body { flex: 1; min-height: 70px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.pl-row { min-height: 52px; padding-left: 14px; }
+.pl-row .mini { margin-left: 4px; }
+.pl-song { padding: 10px 14px; font-weight: bold; color: #2c3d55; background: #eef3fb; border-bottom: 1px solid #cfd8e6; }
+.pl-foot { flex: none; display: flex; gap: 8px; padding: 10px; border-top: 1px solid #cfd8e6; background: #f2f5f9; }
+.pl-foot > .btn { flex: 1; }
+.pl-foot .pl-del { color: #b3261e; }
+.pl-new { display: flex; gap: 8px; width: 100%; }
+.pl-new input { flex: 1; min-width: 0; height: 36px; border-radius: 8px; border: 1px solid #8e96a1; padding: 0 10px; font: 16px var(--font);
+  box-shadow: inset 0 1px 3px rgba(0,0,0,.3); outline: none; }
+.pl-new .btn { height: 36px; }
+.row .mini + .mini { margin-left: -4px; }

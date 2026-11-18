@@ -374,5 +374,109 @@
     ctx.restore();
   }
 
-  root.MbxDraw = { render, leadIn };
+  /* ---------------------------------------------------------------- phones: lines that wrap
+   * On a narrow screen a whole line on one row gets tiny, so here a line wraps between words onto
+   * up to three rows, as big as the area allows; the next line follows, smaller and dimmer. */
+  const wrapCache = new WeakMap();
+  function wrapLine(ctx, tr, li, px, maxw) {
+    const l = tr.lines[li];
+    let sizes = wrapCache.get(l);
+    if (!sizes) wrapCache.set(l, (sizes = new Map()));
+    const key = px + "|" + maxw;
+    let rows = sizes.get(key);
+    if (rows) return rows;
+    setFont(ctx, px, true);
+    rows = [];
+    let row = null;
+    for (let i = l.first; i < l.first + l.count; i++) {
+      const raw = tr.notes[i].text;
+      const startsWord = i === l.first || /^\s/.test(raw) || /\s$/.test(tr.notes[i - 1].text);
+      if (startsWord && row && row.w + ctx.measureText(wordFrom(tr, i, l)).width > maxw && row.notes.length) row = null;
+      if (!row) rows.push((row = { text: "", w: 0, notes: [] }));
+      const text = row.notes.length ? raw : raw.replace(/^\s+/, "");
+      const nw = ctx.measureText(text).width;
+      row.notes.push({ i, w: nw });
+      row.text += text;
+      row.w += nw;
+    }
+    for (const r of rows) r.text = r.text.replace(/\s+$/, "");
+    if (sizes.size > 8) sizes.clear();
+    sizes.set(key, rows);
+    return rows;
+  }
+  /* the word that starts at note i (up to the next space), for deciding where a row breaks */
+  function wordFrom(tr, i, l) {
+    let w = tr.notes[i].text.replace(/^\s+/, "");
+    for (let j = i + 1; j < l.first + l.count && !/\s$/.test(w) && !/^\s/.test(tr.notes[j].text); j++) w += tr.notes[j].text;
+    return w.trimEnd();
+  }
+
+  /* the rows of one line, centred on cx from y; current: white, swept in the sung colour */
+  function drawRows(ctx, s, tr, li, t, rows, cx, y, px, sung, current) {
+    const b = C.timeBeat(s, t), lh = px * 1.28;
+    rows.forEach((r, k) => {
+      const x = Math.round(cx - r.w / 2), ry = Math.round(y + k * lh);
+      ctx.drawImage(textImage(r.text, px, "base", current ? "#fff" : "rgba(205,208,214,0.8)"), x - 2, ry - 2);
+      if (!current) return;
+      let sx = x;
+      for (const n of r.notes) {
+        const note = tr.notes[n.i];
+        if (b < note.start) break;
+        if (b < note.start + note.len) {
+          sx += (n.w * (b - note.start)) / note.len;
+          break;
+        }
+        sx += n.w;
+      }
+      if (sx <= x) return;
+      const lit = textImage(r.text, px, "sung", sung);
+      const sw = Math.min(lit.width, Math.ceil(sx - x) + 2);
+      if (sw > 0) ctx.drawImage(lit, 0, 0, sw, lit.height, x - 2, ry - 2, sw, lit.height);
+    });
+    /* before the line: a lead-in bar centred above it, full as singing starts */
+    const prevEnd = li > 0 ? C.beatTime(s, tr.lines[li - 1].end) : -Infinity;
+    const lead = current ? leadIn(prevEnd, C.beatTime(s, tr.lines[li].start), t, LEAD_MIN_S) : null;
+    if (lead != null) leadBar(ctx, cx - px * 1.4, y - px * 0.62, px * 2.8, px * 0.3, lead, sung);
+  }
+
+  /* One frame, phone layout, in the area x, y, w, h of the canvas. v: {song, t, x, y, w, h, scale
+   * (the reader's text size, 1 = normal), notes (the note lane above the lyrics, when there's room),
+   * back (fill the area with black glass first)}. */
+  function renderPhone(ctx, v) {
+    const { song: s, t, x, y, w, h } = v;
+    if (v.back) glass(ctx, x, y, w, h, 0);
+    const duet = s.tracks.length === 2, parts = duet ? 2 : 1, ph = h / parts;
+    s.tracks.forEach((tr, k) => {
+      const py = y + k * ph, li = C.lineAt(s, tr, t);
+      if (li < 0) return;
+      /* the note lane: the top third, when the area is tall enough for it */
+      let ty = py, th = ph;
+      if (v.notes && !duet && h > w * 0.75) {
+        const lh = Math.min(ph * 0.34, w * 0.42);
+        glass(ctx, x + w * 0.03, py + ph * 0.03, w * 0.94, lh, Math.min(18, lh * 0.1));
+        drawLane(ctx, s, tr, t, x + w * 0.03, py + ph * 0.03, w * 0.94, lh, BLUE);
+        ty = py + ph * 0.03 + lh;
+        th = ph - (ty - py);
+      }
+      /* as big as fits: the line in at most 3 rows and the next in at most 2, within the area */
+      const maxw = w * 0.92, nextLi = !duet && li + 1 < tr.lines.length ? li + 1 : -1;
+      let px = Math.min(w * 0.12, th * 0.2) * (v.scale || 1), rows, nrows = [], npx = 0;
+      for (let tries = 0; tries < 14; tries++) {
+        rows = wrapLine(ctx, tr, li, Math.round(px), maxw);
+        npx = Math.round(px * 0.72);
+        nrows = nextLi >= 0 ? wrapLine(ctx, tr, nextLi, npx, maxw) : [];
+        const need = rows.length * px * 1.28 + (nrows.length ? px * 0.55 + nrows.length * npx * 1.28 : 0);
+        const wide = rows.concat(nrows).some((r) => r.w > maxw); /* one long word */
+        if (rows.length <= 3 && nrows.length <= 2 && need <= th * 0.86 && !wide) break;
+        px *= 0.9;
+      }
+      px = Math.round(px);
+      const need = rows.length * px * 1.28 + (nrows.length ? px * 0.55 + nrows.length * npx * 1.28 : 0);
+      const top = ty + Math.max(px * 0.7, (th - need) / 2);
+      drawRows(ctx, s, tr, li, t, rows, x + w / 2, top, px, SUNG[k], true);
+      if (nrows.length) drawRows(ctx, s, tr, nextLi, t, nrows, x + w / 2, top + rows.length * px * 1.28 + px * 0.55, npx, SUNG[k], false);
+    });
+  }
+
+  root.MbxDraw = { render, renderPhone, leadIn };
 })(typeof globalThis !== "undefined" ? globalThis : this);

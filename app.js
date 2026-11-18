@@ -230,6 +230,17 @@ function next() {
   playSong(list[0]);
 }
 
+/* playlists (this device's): play one through the queue, or save the song that's on */
+function enqueueAll(list) {
+  for (const s of list) if (!mode.queue.includes(s.id)) mode.queue.push(s.id);
+  save();
+  renderUpNext();
+  toast(`Queued ${list.length} song${list.length === 1 ? "" : "s"}`);
+  if (!cur && list.length) playSong(list[0]);
+}
+$("plBtn").addEventListener("click", () => openPlaylists({ queue: enqueue, queueAll: enqueueAll }));
+$("saveBtn").addEventListener("click", () => (cur ? saveToPlaylist(cur.rec, toast) : toast("Nothing playing to save")));
+
 function enqueue(s) {
   if (!mode.queue.includes(s.id)) mode.queue.push(s.id);
   save();
@@ -239,7 +250,7 @@ function enqueue(s) {
 }
 
 /* ------------------------------------------------------------------ lists */
-function row(s, { tag, onClick, button } = {}) {
+function row(s, { tag, onClick, button, save } = {}) {
   const r = el("div", "row");
   const img = el("img");
   img.loading = "lazy";
@@ -250,6 +261,12 @@ function row(s, { tag, onClick, button } = {}) {
   if (tag) t.appendChild(el("span", "tag", tag));
   txt.append(t, el("div", "a", s.artist + (s.v ? "" : " · audio only")));
   r.append(img, txt);
+  if (save) {
+    const p = el("button", "mini", "☆");
+    p.title = "Save to a playlist";
+    p.addEventListener("click", (e) => (e.stopPropagation(), closeResults(), saveToPlaylist(s, toast)));
+    r.appendChild(p);
+  }
   if (button) {
     const b = el("button", "mini", button.label);
     b.title = button.title;
@@ -315,6 +332,7 @@ function paintResults() {
     ...results.map((s, i) => {
       const r = row(s, {
         onClick: () => (closeResults(), playSong(s)),
+        save: true,
         button: { label: "+", title: "Add to the queue", run: () => enqueue(s) },
       });
       if (i === sel) r.classList.add("sel");
@@ -362,9 +380,21 @@ $("shuffleBtn").addEventListener("click", () => {
   mode.upnextFor = -1;
   renderUpNext();
 });
+/* Full screen. iPhones can't make a page element full screen, so there (or if it's refused) the
+ * stage just fills the window instead ("fake"); hiding the address bar is up to the phone. */
+function setFakeFull(on) {
+  $("stage").classList.toggle("fake", on);
+  $("stage").classList.toggle("fs", on);
+  document.body.classList.toggle("stage-full", on);
+  wake();
+}
 function toggleFullscreen() {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else $("stage").requestFullscreen().catch(() => toast("Full screen isn't allowed here"));
+  const st = $("stage");
+  if (st.classList.contains("fake")) return setFakeFull(false);
+  if (document.fullscreenElement || document.webkitFullscreenElement) return (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  const go = st.requestFullscreen || st.webkitRequestFullscreen;
+  if (!go) return setFakeFull(true);
+  Promise.resolve(go.call(st)).catch(() => setFakeFull(true));
 }
 $("fsBtn").addEventListener("click", toggleFullscreen);
 $("fsExit").addEventListener("click", toggleFullscreen);
@@ -376,7 +406,18 @@ $("fsVol").addEventListener("input", (e) => {
   $("vol").dispatchEvent(new Event("input"));
 });
 for (const id of ["fsBar"]) $(id).addEventListener("click", (e) => e.stopPropagation());
-$("cover").addEventListener("click", togglePlay);
+/* a tap (touch) in full screen shows or hides the control bar, like a phone's video player; the bar's
+ * own button pauses. A mouse click still pauses. */
+let lastPointer = "mouse";
+$("stage").addEventListener("pointerdown", (e) => (lastPointer = e.pointerType), true);
+$("cover").addEventListener("click", () => {
+  if (lastPointer === "touch" && $("stage").classList.contains("fs")) {
+    if ($("stage").classList.contains("idle")) wake();
+    else (clearTimeout(idleTimer), $("stage").classList.add("idle"));
+    return;
+  }
+  togglePlay();
+});
 $("pauseScreen").addEventListener("click", togglePlay);
 $("cover").addEventListener("dblclick", toggleFullscreen);
 
@@ -426,12 +467,15 @@ function wake() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => !$("fsBar").matches(":hover") && $("stage").classList.add("idle"), 3000);
 }
-$("stage").addEventListener("mousemove", wake);
-$("stage").addEventListener("mousedown", wake);
-document.addEventListener("fullscreenchange", () => {
-  $("stage").classList.toggle("fs", document.fullscreenElement === $("stage"));
+$("stage").addEventListener("mousemove", () => lastPointer !== "touch" && wake());
+$("stage").addEventListener("mousedown", () => lastPointer !== "touch" && wake());
+function onFullChange() {
+  const fe = document.fullscreenElement || document.webkitFullscreenElement;
+  $("stage").classList.toggle("fs", fe === $("stage") || $("stage").classList.contains("fake"));
   wake();
-});
+}
+document.addEventListener("fullscreenchange", onFullChange);
+document.addEventListener("webkitfullscreenchange", onFullChange);
 
 /* ads: YouTube won't let a page press its Skip button, so the cover steps aside and they click it.
  * An ad is likely when the player says it's playing but the song's time doesn't move. */
@@ -506,7 +550,7 @@ function setBgAlpha(a) {
 }
 /* The lyrics are drawn at no more than 1280 x 720 on a TV (1920 wide elsewhere) and scaled up by the
  * screen: a 4K TV would otherwise redraw 8 million pixels a frame on a weak chip, over the video. */
-let drawScale = 1;
+let drawScale = 1, portrait = false;
 /* Levels (the width the lyrics are drawn at, and how often): if the screen keeps missing frames,
  * the lyrics step down a level (on a TV: 60 a second, then 30, then 540p, then 360p); after a
  * couple of minutes running smoothly they try a level up again. The level that works is
@@ -522,6 +566,9 @@ function sizeCanvas() {
   canvas.height = bgCanvas.height = Math.max(1, Math.round(r.height * drawScale));
   bg.state.key = "";
   lastSig = "";
+  /* taller than 4:3 (a phone held upright): the video at the top, the lyrics underneath */
+  portrait = !TV && r.height > r.width * 0.8;
+  $("stage").classList.toggle("portrait", portrait);
 }
 new ResizeObserver(sizeCanvas).observe($("stage"));
 
@@ -587,6 +634,14 @@ function frame(now) {
   lastDraw = now;
   const t0 = performance.now();
   ctx.clearRect(0, 0, W, H);
+  if (portrait) {
+    /* a phone held upright: the video along the top, the lyrics big in the space below it */
+    const vh = Math.round((W * 9) / 16);
+    MbxDraw.renderPhone(ctx, { song: cur.song, t: vt - cur.offset + cur.nudge, x: 0, y: vh, w: W, h: H - vh, notes: settings.notes });
+    setBgAlpha(0);
+    frameStat(performance.now() - t0);
+    return;
+  }
   MbxDraw.render(ctx, {
     song: cur.song,
     offset: cur.offset,

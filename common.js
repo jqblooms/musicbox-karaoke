@@ -208,3 +208,147 @@ function fairOrder(items) {
   return sorted.sort((a, b) => round.get(a) - round.get(b) || (a.at || 0) - (b.at || 0));
 }
 const ordinal = (n) => n + (n % 10 === 1 && n % 100 !== 11 ? "st" : n % 10 === 2 && n % 100 !== 12 ? "nd" : n % 10 === 3 && n % 100 !== 13 ? "rd" : "th");
+
+/* ------------------------------------------------------------------ playlists
+ * Made by whoever is holding the phone or sitting at the screen, and kept on that device only
+ * (localStorage mbxPlaylists): [{id, name, songs: [song id, ...]}]. Both pages share the panels:
+ * openPlaylists() lists them and plays them through the page's own queue; saveToPlaylist() adds a
+ * song to one (or to a new one). */
+const Playlists = {
+  all: () => (store("mbxPlaylists") || []).filter((p) => p && Array.isArray(p.songs)),
+  save: (list) => store("mbxPlaylists", list),
+  create(name) {
+    const list = this.all(), p = { id: Date.now().toString(36), name: name.trim().slice(0, 40) || "My playlist", songs: [] };
+    list.push(p);
+    this.save(list);
+    return p;
+  },
+  update(id, fn) {
+    const list = this.all(), p = list.find((x) => x.id === id);
+    if (p) fn(p), this.save(list);
+    return p;
+  },
+  remove(id) {
+    this.save(this.all().filter((p) => p.id !== id));
+  },
+};
+
+/* a sheet over the page: a card with a title, a body and buttons; closes on the backdrop */
+function plSheet(title) {
+  const back = el("div", "name-sheet pl-sheet"), card = el("div", "name-card pl-card");
+  const head = el("div", "pl-head"), body = el("div", "pl-body"), foot = el("div", "pl-foot");
+  head.append(el("b", "", title));
+  const close = el("button", "btn small", "Done");
+  close.type = "button";
+  close.addEventListener("click", () => back.remove());
+  head.append(close);
+  card.append(head, body, foot);
+  back.append(card);
+  back.addEventListener("click", (e) => e.target === back && back.remove());
+  document.body.append(back);
+  return { back, card, head, body, foot, title: head.firstChild };
+}
+function plRow(main, sub, onClick, buttons = []) {
+  const r = el("div", "row pl-row"), txt = el("div", "txt");
+  txt.append(el("div", "t", main), el("div", "a", sub));
+  r.append(txt);
+  for (const [label, title, run] of buttons) {
+    const b = el("button", "mini", label);
+    b.type = "button";
+    b.title = title;
+    b.addEventListener("click", (e) => (e.stopPropagation(), run()));
+    r.append(b);
+  }
+  if (onClick) r.addEventListener("click", onClick);
+  return r;
+}
+function plNewForm(onMade, label = "New playlist") {
+  const f = el("form", "pl-new");
+  const inp = el("input");
+  inp.placeholder = "Name a new playlist";
+  inp.maxLength = 40;
+  inp.autocomplete = "off";
+  const b = el("button", "btn blue small", label);
+  f.append(inp, b);
+  f.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!inp.value.trim()) return inp.focus();
+    onMade(Playlists.create(inp.value));
+    inp.value = "";
+  });
+  return f;
+}
+const songsIn = (p) => p.songs.map((id) => songs.byId.get(id)).filter(Boolean); /* hidden ones (child-friendly) left out */
+
+/* "Save to a playlist": every playlist with a tick if the song is in it (tap to add or take out) */
+function saveToPlaylist(s, toastFn) {
+  const sh = plSheet("Save to a playlist");
+  const paint = () => {
+    const list = Playlists.all();
+    sh.body.replaceChildren(
+      el("div", "pl-song", `${s.title} · ${s.artist}`),
+      ...list.map((p) => {
+        const has = p.songs.includes(s.id);
+        return plRow((has ? "✓ " : "") + p.name, `${p.songs.length} song${p.songs.length === 1 ? "" : "s"}`, () => {
+          Playlists.update(p.id, (x) => (x.songs = has ? x.songs.filter((id) => id !== s.id) : [...x.songs, s.id]));
+          toastFn?.(has ? `Taken out of ${p.name}` : `Saved to ${p.name}`);
+          paint();
+        });
+      })
+    );
+    if (!list.length) sh.body.append(el("div", "empty", "No playlists yet - name one below"));
+  };
+  sh.foot.replaceChildren(plNewForm((p) => {
+    Playlists.update(p.id, (x) => x.songs.push(s.id));
+    toastFn?.(`Saved to ${p.name}`);
+    paint();
+  }, "Create & save"));
+  paint();
+}
+
+/* the playlists: open one to see its songs, play it all or a song, take songs out, delete it.
+ * how: {queue(song), queueAll(songs)} - the page's own way of queueing */
+function openPlaylists(how) {
+  const sh = plSheet("My playlists");
+  let open = null;
+  const paint = () => {
+    const list = Playlists.all();
+    const p = open && list.find((x) => x.id === open);
+    if (!p) {
+      open = null;
+      sh.title.textContent = "My playlists";
+      sh.body.replaceChildren(...list.map((x) => plRow(x.name, `${x.songs.length} song${x.songs.length === 1 ? "" : "s"}`, () => ((open = x.id), paint()), [
+        ["▶", "Play the whole playlist", () => playAll(x)],
+      ])));
+      if (!list.length) sh.body.append(el("div", "empty", "No playlists yet. Name one below, then save songs to it with ☆ next to a song."));
+      sh.foot.replaceChildren(plNewForm(() => paint()));
+      return;
+    }
+    sh.title.textContent = p.name;
+    const items = songsIn(p);
+    sh.body.replaceChildren(...items.map((s) => plRow(s.title, s.artist, () => how.queue(s), [
+      ["+", "Add to the queue", () => how.queue(s)],
+      ["×", "Take it out of the playlist", () => (Playlists.update(p.id, (x) => (x.songs = x.songs.filter((id) => id !== s.id))), paint())],
+    ])));
+    if (!items.length) sh.body.append(el("div", "empty", p.songs.length ? "Its songs are hidden by child-friendly mode" : "No songs yet - save some with ☆ next to a song"));
+    const back = el("button", "btn small", "‹ Playlists"), play = el("button", "btn blue small", "Play all"), del = el("button", "btn small pl-del", "Delete");
+    for (const b of [back, play, del]) b.type = "button";
+    back.addEventListener("click", () => ((open = null), paint()));
+    play.addEventListener("click", () => playAll(p));
+    play.disabled = !items.length;
+    del.addEventListener("click", () => {
+      if (!confirm(`Delete the playlist "${p.name}"?`)) return;
+      Playlists.remove(p.id);
+      open = null;
+      paint();
+    });
+    sh.foot.replaceChildren(back, play, del);
+  };
+  const playAll = (p) => {
+    const items = songsIn(p);
+    if (!items.length) return;
+    how.queueAll(items);
+    sh.back.remove();
+  };
+  paint();
+}
