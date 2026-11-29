@@ -4,6 +4,17 @@
 "use strict";
 
 const TV = new URLSearchParams(location.search).get("tv") === "1"; /* TV mode (the TV app) */
+/* the Windows app (?client=1, remembered): the page is all there is, so no links out of it */
+if (new URLSearchParams(location.search).get("client") === "1") store("mbxClient", true);
+const CLIENT = store("mbxClient") === true;
+
+/* "Download app": Windows or Android - not inside the apps themselves */
+$("dlBtn").hidden = TV || CLIENT;
+$("dlBtn").addEventListener("click", () => ($("dlSheet").hidden = false));
+$("dlClose").addEventListener("click", () => ($("dlSheet").hidden = true));
+$("dlSheet").addEventListener("click", (e) => e.target === $("dlSheet") && ($("dlSheet").hidden = true));
+for (const a of document.querySelectorAll(".dl-opt")) a.addEventListener("click", () => setTimeout(() => ($("dlSheet").hidden = true), 300));
+if (CLIENT) for (const a of document.querySelectorAll(".lock-credit a")) a.replaceWith(a.textContent);
 
 /* ------------------------------------------------------------------ state: queue, history, taste */
 const st = store("mbxWeb") || {};
@@ -772,7 +783,7 @@ async function showQr() {
   q.make();
   const src = q.createDataURL(6, 2);
   $("qr").src = $("fsQr").src = $("tvQrImg").src = src;
-  $("qrLink").href = songbookUrl();
+  if (!CLIENT) $("qrLink").href = songbookUrl(); /* in the Windows app the QR code is for phones only */
 }
 
 async function hostSongbook() {
