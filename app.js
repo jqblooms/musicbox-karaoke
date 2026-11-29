@@ -9,7 +9,7 @@ const TV = new URLSearchParams(location.search).get("tv") === "1"; /* TV mode (t
 const st = store("mbxWeb") || {};
 const mode = { queue: st.queue || [], history: st.history || [], exclude: [], upnext: [], upnextFor: -1 };
 const taste = store("mbxTaste") || { artists: {} };
-const settings = Object.assign({ notes: true, lyrics: true }, store("mbxSettings") || {});
+const settings = Object.assign({ notes: true, lyrics: true, sponsors: true }, store("mbxSettings") || {});
 const save = () => store("mbxWeb", { queue: mode.queue, history: mode.history.slice(-300) });
 
 let toastTimer = 0;
@@ -243,7 +243,7 @@ function sponsorUse(id) {
 
 /* four times a second is enough to catch a segment near its start */
 setInterval(() => {
-  if (!cur || !player || !player.seekTo || !clock.playing || !sponsor.segs.length || sponsor.id !== cur.yt) return;
+  if (!settings.sponsors || !cur || !player || !player.seekTo || !clock.playing || !sponsor.segs.length || sponsor.id !== cur.yt) return;
   if ($("adCard") && !$("adCard").hidden) return; /* an ad is in the way: its time is not the song's */
   const t = videoTime();
   for (const g of sponsor.segs) {
@@ -577,6 +577,13 @@ $("notesSw").checked = settings.notes;
 $("notesSw").addEventListener("change", (e) => {
   settings.notes = e.target.checked;
   store("mbxSettings", settings);
+});
+/* skipping SponsorBlock's marked parts (sponsors, intros, outros, non-music): on unless switched off */
+$("sponsorSw").checked = settings.sponsors;
+$("sponsorSw").addEventListener("change", (e) => {
+  settings.sponsors = e.target.checked;
+  store("mbxSettings", settings);
+  toast(settings.sponsors ? "Skipping sponsors: on" : "Skipping sponsors: off");
 });
 document.addEventListener("keydown", (e) => {
   if (e.target.closest("input, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
