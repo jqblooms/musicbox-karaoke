@@ -80,6 +80,7 @@ async function playSong(rec) {
   showLoading(rec, "Starting the video…");
   /* auto: an algorithm's suggestion nobody chose - a phone's pick may jump in over it */
   cur = { rec, song, yt, by: rec.by || "", auto: !!rec.auto, offset: yt === rec.v ? song.videogap : 0, nudge: 0, played: 0, ended: false, st: { alpha: 0, alphaTarget: 0 } };
+  sponsorUse(yt);
   listenNudge(cur);
   publishNow();
   publishPlay();
@@ -157,6 +158,7 @@ setInterval(() => {
     cur.prefetched = true;
     const n = upNext()[0];
     if (n) chartText(n.id).catch(() => {});
+    if (n && ytOf(n)) sponsorFetch(ytOf(n));
   }
   stillAtEnd = d > 0 && d - t < 1.2 && !clock.playing ? stillAtEnd + 1 : 0;
   if (stillAtEnd >= 2) endSong();
@@ -191,6 +193,68 @@ function videoTime() {
   clock.out = t;
   return t;
 }
+
+/* ------------------------------------------------------------------ SponsorBlock
+ * The community's SponsorBlock database says which parts of a video are not the song (sponsor
+ * reads, self-promo, intros, outros, non-music). SponsorBlock's own extension cannot live in this
+ * page, but its API is public, and skipping is just a seek - the lyrics follow. Segments are cached
+ * on this device for a week. Data: sponsor.ajay.app, CC BY-NC-SA 4.0. */
+const SB_CATEGORIES = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "filler", "music_offtopic"];
+const SB_TTL = 7 * 864e5;
+const sponsor = { id: "", segs: [], seen: new Set() };
+const sbPending = new Map();
+
+function sbRead(id) {
+  const c = store("mbxSB:" + id);
+  return c && Array.isArray(c.segs) && Date.now() - (c.at || 0) < SB_TTL ? c.segs : null;
+}
+
+/* fetch a video's segments (once), and keep them for later songs */
+function sponsorFetch(id) {
+  if (!id) return Promise.resolve([]);
+  const hit = sbRead(id);
+  if (hit) return Promise.resolve(hit);
+  if (sbPending.has(id)) return sbPending.get(id);
+  const q = `https://sponsor.ajay.app/api/skipSegments?categories=${encodeURIComponent(JSON.stringify(SB_CATEGORIES))}&videoID=${encodeURIComponent(id)}`;
+  const p = fetch(q)
+    .then((r) => (r.status === 404 ? [] : r.ok ? r.json() : Promise.reject(new Error("SponsorBlock " + r.status))))
+    .then((list) => {
+      if (!Array.isArray(list)) return [];
+      const segs = list
+        .filter((s) => Array.isArray(s.segment) && +s.segment[1] > +s.segment[0] && (!s.actionType || s.actionType === "skip"))
+        .map((s) => ({ s: +s.segment[0], e: +s.segment[1], c: String(s.category || ""), u: String(s.UUID || s.segment[0] + "-" + s.segment[1]) }))
+        .sort((a, b) => a.s - b.s);
+      store("mbxSB:" + id, { at: Date.now(), segs });
+      return segs;
+    })
+    .catch(() => [])
+    .finally(() => sbPending.delete(id));
+  sbPending.set(id, p);
+  return p;
+}
+
+/* a new song: its segments, at once from the cache, else as soon as they arrive */
+function sponsorUse(id) {
+  sponsor.id = id;
+  sponsor.seen = new Set();
+  sponsor.segs = sbRead(id) || [];
+  if (!sponsor.segs.length && id) sponsorFetch(id).then((segs) => sponsor.id === id && (sponsor.segs = segs));
+}
+
+/* four times a second is enough to catch a segment near its start */
+setInterval(() => {
+  if (!cur || !player || !player.seekTo || !clock.playing || !sponsor.segs.length || sponsor.id !== cur.yt) return;
+  if ($("adCard") && !$("adCard").hidden) return; /* an ad is in the way: its time is not the song's */
+  const t = videoTime();
+  for (const g of sponsor.segs) {
+    if (t < g.s || t >= g.e - 0.2 || sponsor.seen.has(g.u)) continue;
+    sponsor.seen.add(g.u);
+    const dur = player.getDuration?.() || 0;
+    const to = dur > 0 ? Math.min(g.e, dur - 0.05) : g.e;
+    if (to > t + 0.05) player.seekTo(to, true);
+    break;
+  }
+}, 250);
 
 /* leaving a song: did they stay with it? */
 function leaveSong() {

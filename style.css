@@ -30,6 +30,8 @@ body { font: 15px var(--font); color: #000; background: #c5ccd4 repeating-linear
   background: linear-gradient(#8fd0ff, #3d8fe0); border: 1px solid #23609e; text-shadow: 0 -1px 0 rgba(0,0,0,.3); }
 .lock-msg { min-height: 1.3em; margin: 12px 0 0; color: #4c566c; }
 .lock-msg.bad { color: #b3261e; }
+.lock-credit { margin: 10px 0 0; font-size: 11px; color: #8a939f; }
+.lock-credit a { color: #5a7fb0; }
 .shake { animation: shake .35s; }
 @keyframes shake { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
 
