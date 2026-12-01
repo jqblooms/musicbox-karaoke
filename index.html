@@ -7,7 +7,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>musicbox karaoke</title>
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1796092250470">
+<link rel="stylesheet" href="style.css?v=1796093113368">
 </head>
 <body>
   <!-- the lock: the songs are encrypted; the password unlocks them here, in the browser -->
@@ -33,8 +33,31 @@
         <input id="q" type="search" placeholder="Search karaoke songs" autocomplete="off" spellcheck="false">
         <div id="results" class="results" hidden></div>
       </div>
-      <button id="dlBtn" class="btn small nav-dl" type="button" hidden>Download app</button>
+      <button id="gBtn" class="btn small nav-dl" type="button" title="Some videos (age-restricted ones) only play when this screen is signed in to YouTube"><span class="long">Sign in with Google</span><span class="short">Sign in</span></button>
+      <button id="dlBtn" class="btn small nav-dl" type="button" hidden><span class="long">Download app</span><span class="short">App</span></button>
     </header>
+    <!-- once, on the website (not the apps): block YouTube's ads, or use the app -->
+    <div id="tipSheet" class="name-sheet" hidden>
+      <div class="name-card dl-card">
+        <b>Tip: block YouTube's ads</b>
+        <span id="tipText">Ads can interrupt a song. A free ad blocker for your browser stops them:</span>
+        <a id="tipBlock" class="btn blue dl-opt" target="_blank" rel="noopener"><b id="tipName"></b><small id="tipFor"></small></a>
+        <a class="tip-more" target="_blank" rel="noopener" href="https://github.com/uBlockOrigin/uBOL-home#readme">uBlock for other browsers</a>
+        <div id="tipApp" class="tip-app">
+          <span>Or use the musicbox app instead: ads are already blocked there.</span>
+          <button id="tipAppBtn" class="btn dl-opt" type="button"><b>Download the app</b></button>
+        </div>
+        <button id="tipOk" class="btn" type="button">Got it</button>
+      </div>
+    </div>
+    <!-- signing this screen in to YouTube (Google's own sign-in page, in a window of its own) -->
+    <div id="gSheet" class="name-sheet" hidden>
+      <div class="name-card">
+        <b>Sign in with Google</b>
+        <span>Sign in in the window that opened. Some videos (age-restricted ones) only play once this screen is signed in to YouTube. Then press Done.</span>
+        <div class="name-btns"><button type="button" id="gCancel" class="btn">Cancel</button><button type="button" id="gDone" class="btn blue">Done</button></div>
+      </div>
+    </div>
     <!-- the apps: the karaoke screen on its own, with ads blocked -->
     <div id="dlSheet" class="name-sheet" hidden>
       <div class="name-card dl-card">
@@ -106,6 +129,7 @@
             <button id="tvNext" class="tv-item">Next song</button>
             <button id="tvUpnext" class="tv-item">Up next</button>
             <button id="tvTonight" class="tv-item">Tonight's top singers</button>
+            <button id="tvSignin" class="tv-item">Sign in with Google</button>
           </div>
           <div id="tvHint" class="tv-hint" hidden>&#9660; Up next &nbsp;&middot;&nbsp; &#9650; or Menu button: Menu &nbsp;&middot;&nbsp; OK Pause &nbsp;&middot;&nbsp; &#9664; &#9654; 10 s</div>
           <div id="adCard" class="ad-card" hidden><div><b>Ad</b><span>Your song starts in a moment</span></div></div>
@@ -148,10 +172,10 @@
     </main>
   </section>
 
-  <script src="chart.js?v=1796092250470"></script>
-  <script src="draw.js?v=1796092250470"></script>
-  <script src="recommend.js?v=1796092250470"></script>
-  <script src="common.js?v=1796092250470"></script>
-  <script src="app.js?v=1796092250470"></script>
+  <script src="chart.js?v=1796093113368"></script>
+  <script src="draw.js?v=1796093113368"></script>
+  <script src="recommend.js?v=1796093113368"></script>
+  <script src="common.js?v=1796093113368"></script>
+  <script src="app.js?v=1796093113368"></script>
 </body>
 </html>

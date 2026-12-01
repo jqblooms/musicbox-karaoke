@@ -16,6 +16,35 @@ $("dlSheet").addEventListener("click", (e) => e.target === $("dlSheet") && ($("d
 for (const a of document.querySelectorAll(".dl-opt")) a.addEventListener("click", () => setTimeout(() => ($("dlSheet").hidden = true), 300));
 if (CLIENT) for (const a of document.querySelectorAll(".lock-credit a")) a.replaceWith(a.textContent);
 
+/* "Sign in with Google": Google's own sign-in page for YouTube. The browser (or app) is then signed
+ * in to YouTube, which age-restricted videos need even in the embedded player (an OAuth sign-in to
+ * this page wouldn't do: the player only knows the browser's own YouTube sign-in). In a window of
+ * its own, closed with Done; in the Android app (TV mode) this page goes there itself and the app
+ * brings it back when Google is done. Afterwards, videos skipped here as "not allowed" get another go. */
+const SIGNIN = "https://accounts.google.com/ServiceLogin?service=youtube&continue=" +
+  encodeURIComponent("https://www.youtube.com/signin?action_handle_signin=true&next=%2F");
+let gWin = null;
+function signIn() {
+  if (TV) return void (location.href = SIGNIN);
+  gWin = window.open(SIGNIN, "mbxGoogle", "width=520,height=720");
+  if (!gWin) return toast("Allow pop-ups for this page, then try again");
+  $("gSheet").hidden = false;
+}
+function signedIn(done) {
+  $("gSheet").hidden = true;
+  try { gWin?.close(); } catch {}
+  gWin = null;
+  if (!done) return;
+  for (const yt of Object.keys(blockedHere)) broken.delete(yt), delete blockedHere[yt];
+  store("mbxBlocked", blockedHere);
+  toast("Signed in - age-restricted songs can play now");
+}
+$("gBtn").addEventListener("click", signIn);
+$("gDone").addEventListener("click", () => signedIn(true));
+$("gCancel").addEventListener("click", () => signedIn(false));
+$("tvSignin").addEventListener("click", signIn);
+if (TV && document.referrer.includes("youtube.com")) toast("Signed in - age-restricted songs can play now");
+
 /* ------------------------------------------------------------------ state: queue, history, taste */
 const st = store("mbxWeb") || {};
 const mode = { queue: st.queue || [], history: st.history || [], exclude: [], upnext: [], upnextFor: -1 };
@@ -181,9 +210,12 @@ function onError(e) {
   if (!cur) return;
   hideLoading();
   mode.exclude.push(cur.rec.id);
-  if ([2, 100, 101, 150].includes(e.data)) reportBroken(cur.yt, e.data);
-  const why = e.data === 101 || e.data === 150 ? "isn't allowed to play outside YouTube" : "won't play";
-  toast(`${cur.rec.title} ${why} - skipping it`);
+  const blocked = e.data === 101 || e.data === 150;
+  /* gone for everyone (bad id, removed): shared with every screen. Not allowed here (often
+   * age-restricted): depends on who's signed in to YouTube on this screen, so only this one skips it */
+  if (e.data === 2 || e.data === 100) reportBroken(cur.yt, e.data);
+  else if (blocked) blockHere(cur.yt);
+  toast(blocked ? `${cur.rec.title} needs a YouTube sign-in (age-restricted?) - skipping it. YouTube sign-in is at the top.` : `${cur.rec.title} won't play - skipping it`);
   cur.ended = true; /* not a skip of theirs */
   setTimeout(next, 1500);
 }
@@ -962,10 +994,22 @@ function publishNow() {
  * no screen picks them again. And each song's timing nudge, set from phones ("lyrics sooner /
  * later"), fixed once for everyone. */
 const broken = new Set();
+/* videos YouTube won't play on this screen (101/150: not allowed outside YouTube, often
+ * age-restricted - fine once someone signs in to YouTube here): skipped on this device for a day */
+const BLOCK_MS = 864e5;
+const blockedHere = store("mbxBlocked") || {};
+for (const [yt, at] of Object.entries(blockedHere)) Date.now() - at < BLOCK_MS ? broken.add(yt) : delete blockedHere[yt];
+function blockHere(yt) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(yt || "")) return;
+  broken.add(yt);
+  blockedHere[yt] = Date.now();
+  store("mbxBlocked", blockedHere);
+}
 function listenShared(fb) {
   const { db, database } = fb;
   db.onValue(db.ref(database, `groups/${config.group}/broken`), (snap) => {
-    snap.forEach((c) => void broken.add(c.key));
+    /* only videos gone for everyone; older marks for "not allowed here" (101/150) are ignored */
+    snap.forEach((c) => void ([101, 150].includes(c.val()?.code) || broken.add(c.key)));
   });
 }
 function reportBroken(yt, code) {
@@ -1297,7 +1341,38 @@ window.addEventListener("message", (e) => {
 });
 
 /* ------------------------------------------------------------------ in */
-window.onUnlocked = enter;
+/* Once, on the website (not in the apps or on a TV): ads can interrupt songs, so a tip - the right
+ * uBlock for this browser, or the app instead (not offered on iPhones and iPads: there's no app). */
+function adTip() {
+  if (TV || CLIENT || store("mbxAdTip") || !$("dlSheet").hidden || !$("gSheet").hidden) return;
+  const ua = navigator.userAgent;
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const android = /Android/.test(ua), firefox = /Firefox\//.test(ua), safari = /Safari\//.test(ua) && !/Chrome|Chromium|Edg\//.test(ua);
+  const pick = firefox
+    ? ["uBlock Origin", android ? "for Firefox on Android" : "for Firefox", "https://addons.mozilla.org/firefox/addon/ublock-origin/"]
+    : android
+      ? ["Firefox, then uBlock Origin", "Chrome on Android can't block ads; Firefox can", "https://play.google.com/store/apps/details?id=org.mozilla.firefox"]
+      : ios || safari
+        ? ["uBlock Origin Lite", "for Safari", "https://github.com/uBlockOrigin/uBOL-home#readme"]
+        : ["uBlock Origin Lite", /Edg\//.test(ua) ? "for Edge (from the Chrome Web Store)" : "for Chrome and similar browsers", "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh"];
+  $("tipName").textContent = pick[0];
+  $("tipFor").textContent = pick[1];
+  $("tipBlock").href = pick[2];
+  $("tipApp").hidden = ios;
+  $("tipSheet").hidden = false;
+}
+function tipDone() {
+  store("mbxAdTip", true);
+  $("tipSheet").hidden = true;
+}
+$("tipOk").addEventListener("click", tipDone);
+$("tipBlock").addEventListener("click", () => setTimeout(tipDone, 300));
+$("tipAppBtn").addEventListener("click", () => (tipDone(), ($("dlSheet").hidden = false)));
+window.onUnlocked = (...a) => {
+  const r = enter(...a);
+  setTimeout(adTip, 4000);
+  return r;
+};
 function enter() {
   $("lock").hidden = true;
   $("app").hidden = false;
