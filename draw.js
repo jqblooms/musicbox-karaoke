@@ -47,8 +47,43 @@
     ctx.fill();
   }
 
-  function setFont(ctx, px, bold) {
-    ctx.font = `${bold ? "bold " : ""}${px}px ${FONT}`;
+  function setFont(ctx, px, bold, italic) {
+    ctx.font = `${italic ? "italic " : ""}${bold ? "bold " : ""}${px}px ${FONT}`;
+  }
+
+  /* How a syllable looks, as every karaoke program shows it: freestyle and rap in italics (freestyle
+   * also dimmer), sung notes upright. "" = sung, "f" = freestyle, "r" = rap. */
+  function styleOf(n) {
+    return n.type === "freestyle" ? "f" : n.type === "rap" || n.type === "rapgolden" ? "r" : "";
+  }
+  const FREE_ALPHA = 0.75;
+
+  /* A line (or row) as runs of same-styled syllables: [{text, st, x}] with .w (width, trailing space
+   * trimmed) and .key (for the image cache). x comes from the syllables' own widths, so each run sits
+   * exactly where the sung sweep reaches it. pieces: [{text, st, w}] in order. */
+  function makeRuns(ctx, pieces, px) {
+    const runs = [];
+    let x = 0;
+    for (const p of pieces) {
+      const r = runs[runs.length - 1];
+      if (r && r.st === p.st) r.text += p.text;
+      else runs.push({ text: p.text, st: p.st, x });
+      x += p.w;
+    }
+    while (runs.length > 1 && !runs[runs.length - 1].text.trim()) runs.pop();
+    const last = runs[runs.length - 1] || { text: "", st: "", x: 0 };
+    last.text = last.text.trimEnd();
+    setFont(ctx, px, true, last.st !== "");
+    runs.w = last.x + ctx.measureText(last.text).width;
+    runs.key = runs.map((r) => r.st + r.x.toFixed(2) + "\u0001" + r.text).join("\u0002");
+    return runs;
+  }
+  /* one plain run: the whole text upright (the usual case; the same pixels as before styles) */
+  function plainRuns(text, w) {
+    const runs = [{ text, st: "", x: 0 }];
+    runs.w = w;
+    runs.key = text;
+    return runs;
   }
 
   /* one line of lyrics, centred; current: white with the sung part in colour (clipped) */
@@ -64,17 +99,28 @@
     const key = px + "|" + maxw;
     let m = sizes.get(key);
     if (m) return m;
-    setFont(ctx, px, true);
-    let w = ctx.measureText(l.text).width;
-    if (w > maxw) {
-      px = Math.floor((px * maxw) / w);
-      setFont(ctx, px, true);
-      w = ctx.measureText(l.text).width;
-    }
-    const notes = [];
-    for (let i = l.first; i < l.first + l.count; i++) notes.push(ctx.measureText(tr.notes[i].text).width);
+    let plain = true;
+    for (let i = l.first; i < l.first + l.count; i++) if (styleOf(tr.notes[i])) plain = false;
+    const size = (px) => {
+      if (plain) {
+        setFont(ctx, px, true);
+        const w = ctx.measureText(l.text).width, notes = [];
+        for (let i = l.first; i < l.first + l.count; i++) notes.push(ctx.measureText(tr.notes[i].text).width);
+        return { px, w, notes, runs: plainRuns(l.text, w) };
+      }
+      const pieces = [];
+      let font = null;
+      for (let i = l.first; i < l.first + l.count; i++) {
+        const n = tr.notes[i], st = styleOf(n);
+        if (font !== !!st) setFont(ctx, px, true, (font = !!st));
+        pieces.push({ text: n.text, st, w: ctx.measureText(n.text).width });
+      }
+      const runs = makeRuns(ctx, pieces, px);
+      return { px, w: runs.w, notes: pieces.map((p) => p.w), runs };
+    };
+    m = size(px);
+    if (m.w > maxw) m = size(Math.floor((px * maxw) / m.w));
     if (sizes.size > 8) sizes.clear();
-    m = { px, w, notes };
     sizes.set(key, m);
     return m;
   }
@@ -87,14 +133,18 @@
    * a new canvas or two per line piled up fast. */
   const textCache = new Map();
   let probe = null;
-  function textImage(text, px, kind, colour) {
-    const key = kind + "|" + colour + "|" + px + "|" + text;
+  function textImage(runs, px, kind, colour) {
+    const key = kind + "|" + colour + "|" + px + "|" + runs.key;
     let img = textCache.get(key);
     if (img) return img;
-    probe = probe || document.createElement("canvas").getContext("2d");
-    setFont(probe, px, true);
     const o = Math.max(1, px / 28), pad = 2;
-    const w = Math.ceil(probe.measureText(text).width + o + pad * 2), h = Math.ceil(px * 1.35 + o + pad * 2);
+    let tw = runs.w;
+    if (runs.length === 1 && !runs[0].st) {
+      probe = probe || document.createElement("canvas").getContext("2d");
+      setFont(probe, px, true);
+      tw = probe.measureText(runs[0].text).width;
+    } else if (runs.some((r) => r.st)) tw += px * 0.2; /* italics lean past their width */
+    const w = Math.ceil(tw + o + pad * 2), h = Math.ceil(px * 1.35 + o + pad * 2);
     if (textCache.size > 24) {
       const oldest = textCache.keys().next().value;
       img = textCache.get(oldest);
@@ -103,14 +153,16 @@
     img.width = Math.max(1, w); /* resizing also clears it */
     img.height = Math.max(1, h);
     const g = img.getContext("2d");
-    setFont(g, px, true);
     g.textBaseline = "top";
-    if (kind === "base") {
-      g.fillStyle = "rgba(0,0,0,0.65)";
-      g.fillText(text, pad + o, pad + o);
-    }
-    g.fillStyle = colour;
-    g.fillText(text, pad, pad);
+    /* the shadows first, then the text, so a run's shadow never lies over its neighbour */
+    for (let pass = kind === "base" ? 0 : 1; pass < 2; pass++)
+      for (const r of runs) {
+        setFont(g, px, true, r.st !== "");
+        g.globalAlpha = r.st === "f" ? FREE_ALPHA : 1;
+        g.fillStyle = pass ? colour : "rgba(0,0,0,0.65)";
+        g.fillText(r.text, pad + r.x + (pass ? 0 : o), pad + (pass ? 0 : o));
+      }
+    g.globalAlpha = 1;
     textCache.set(key, img);
     return img;
   }
@@ -123,7 +175,7 @@
     setFont(ctx, px, true);
     const x = Math.round(cx - w / 2);
     y = Math.round(y);
-    const base = textImage(l.text, px, "base", current ? "#fff" : "rgba(205,208,214,0.85)");
+    const base = textImage(m.runs, px, "base", current ? "#fff" : "rgba(205,208,214,0.85)");
     ctx.drawImage(base, x - 2, y - 2);
     if (!current) return;
     /* how far the singing has got: through the note being sung, in proportion */
@@ -153,7 +205,7 @@
     if (cue) leadBar(ctx, cue.x, y + px * 1.12, cue.w, px * 0.16, cue.fill, sung, true);
     if (sx <= x) return;
     /* the sung part: the same line in the sung colour, up to where the singing has got */
-    const lit = textImage(l.text, px, "sung", sung);
+    const lit = textImage(m.runs, px, "sung", sung);
     const sw = Math.min(lit.width, Math.ceil(sx - x) + 2);
     if (sw > 0) ctx.drawImage(lit, 0, 0, sw, lit.height, x - 2, y - 2, sw, lit.height);
   }
@@ -252,14 +304,18 @@
 
   /* the current line's notes by pitch, the passed part lit, a playhead */
   function drawLane(ctx, s, tr, t, x, y, w, h, colours) {
-    const li = C.lineAt(s, tr, t);
+    const li = shownLine(s, tr, t);
     if (li < 0) return;
-    const l = tr.lines[li];
+    const l = tr.lines[li], alpha0 = ctx.globalAlpha, a = alpha0 * fadeOf(s, tr, li, t);
+    /* the lane spans the sung notes' pitches only: freestyle and rap pitches mean nothing (they
+     * would squash the lane), so those notes run along the middle; no sung notes = all in the middle */
     let pmin = Infinity, pmax = -Infinity;
     for (let i = l.first; i < l.first + l.count; i++) {
+      if (!pitched(tr.notes[i])) continue;
       pmin = Math.min(pmin, tr.notes[i].pitch);
       pmax = Math.max(pmax, tr.notes[i].pitch);
     }
+    if (pmin > pmax) pmin = pmax = 0;
     let span = pmax - pmin;
     if (span < 12) {
       pmin -= Math.floor((12 - span) / 2);
@@ -270,9 +326,9 @@
     for (let i = l.first; i < l.first + l.count; i++) {
       const n = tr.notes[i];
       const nx = x + pad + ((n.start - b0) / (b1 - b0)) * iw, nw = (n.len / (b1 - b0)) * iw;
-      const ny = y + h - barH - ((n.pitch - pmin) / span) * (h - barH * 1.4) - barH * 0.2;
+      const ny = pitched(n) ? y + h - barH - ((n.pitch - pmin) / span) * (h - barH * 1.4) - barH * 0.2 : y + (h - barH) / 2;
       const golden = n.type === "golden" || n.type === "rapgolden";
-      ctx.globalAlpha = n.type === "freestyle" ? 0.45 : 1;
+      ctx.globalAlpha = a * (n.type === "freestyle" ? 0.45 : 1);
       capsule(ctx, nx, ny, nw, barH, golden ? GOLD[0] : "rgba(250,251,253,0.92)", golden ? GOLD[1] : "rgba(186,192,204,0.92)");
       if (b > n.start) {
         const lit = b >= n.start + n.len ? nw + barH : (nw * (b - n.start)) / n.len;
@@ -283,8 +339,8 @@
         capsule(ctx, nx, ny, nw, barH, golden ? "#fff4be" : colours[0], golden ? "#f0be3c" : colours[1]);
         ctx.restore();
       }
-      ctx.globalAlpha = 1;
     }
+    ctx.globalAlpha = a;
     if (b >= b0 - 0.5 && b <= b1 + 0.5) {
       const px = x + pad + ((b - b0) / (b1 - b0)) * iw;
       ctx.fillStyle = "rgba(255,255,255,0.16)";
@@ -292,6 +348,23 @@
       ctx.fillStyle = "rgba(255,255,255,0.8)";
       ctx.fillRect(px - 1, y + 6, 2, h - 12);
     }
+    ctx.globalAlpha = alpha0;
+  }
+  const pitched = (n) => n.type === "normal" || n.type === "golden";
+
+  /* The line to show for a part: the one being sung, else the next; after the part's last line,
+   * that line stays for TAIL_S seconds, fading out (fadeOf: 1 .. 0), instead of vanishing the
+   * instant its last note ends. -1 = nothing to show. */
+  const TAIL_S = 2;
+  function shownLine(s, tr, t) {
+    const li = C.lineAt(s, tr, t);
+    if (li >= 0 || !tr.lines.length) return li;
+    const last = tr.lines.length - 1;
+    return t - C.beatTime(s, tr.lines[last].end) < TAIL_S ? last : -1;
+  }
+  function fadeOf(s, tr, li, t) {
+    const over = t - C.beatTime(s, tr.lines[li].end);
+    return over > 0 ? Math.max(0, 1 - over / TAIL_S) : 1;
   }
 
   /* One frame. v: {song, offset (video time - song time), t (song time), dur (video length, 0 =
@@ -303,10 +376,11 @@
   function render(ctx, v) {
     const { song: s, offset, t, dur, W, H, u, lift, notes, map, st, bg } = v;
     const settings = { notes, map };
-    /* show only near singing: from 6 s before a line until it ends */
+    /* show only near singing: from 6 s before a line until it ends (the last line: until it has
+     * faded out, TAIL_S after its end) */
     let near = false;
     for (const tr of s.tracks) {
-      const li = C.lineAt(s, tr, t);
+      const li = shownLine(s, tr, t);
       if (li >= 0 && C.beatTime(s, tr.lines[li].start) - t < 6) near = true;
     }
     st.alphaTarget = near ? 1 : 0;
@@ -323,7 +397,8 @@
     }
     const bottom = settings.map && dur > 0 ? mapY - mapPad : H - lift;
     const duet = s.tracks.length === 2;
-    const barH = (duet ? 280 : 220) * u, barY = bottom - barH;
+    /* a duet: each part's line and, under it, its next line (smaller, dim) */
+    const barH = (duet ? 330 : 220) * u, barY = bottom - barH;
     const lx = 60 * u, ly = 40 * u, lw = W - 120 * u, lh = Math.min(280 * u, barY - ly - 24 * u);
     const notesOn = settings.notes && lh >= 120 * u;
     if (bg) {
@@ -350,12 +425,15 @@
     ctx.globalAlpha = st.alpha;
     const big = 64 * u, small = 42 * u, maxw = W - 100 * u;
     s.tracks.forEach((tr, k) => {
-      const y = duet ? barY + 26 * u + k * 130 * u : barY + 32 * u;
-      const li = C.lineAt(s, tr, t);
+      const y = duet ? barY + 24 * u + k * 156 * u : barY + 32 * u;
+      const li = shownLine(s, tr, t);
       if (li < 0) return;
-      drawLine(ctx, s, tr, li, t, W / 2, y, duet ? big * 0.85 : big, maxw, SUNG[k], true);
-      if (!duet && li + 1 < tr.lines.length) drawLine(ctx, s, tr, li + 1, t, W / 2, y + big * 1.35, small, maxw, SUNG[0], false);
+      ctx.globalAlpha = st.alpha * fadeOf(s, tr, li, t);
+      const px = duet ? big * 0.85 : big;
+      drawLine(ctx, s, tr, li, t, W / 2, y, px, maxw, SUNG[k], true);
+      if (li + 1 < tr.lines.length) drawLine(ctx, s, tr, li + 1, t, W / 2, y + px * 1.35, duet ? small * 0.8 : small, maxw, SUNG[k], false);
     });
+    ctx.globalAlpha = st.alpha;
 
     /* the note panel fits above the lyrics bar; skipped when the player is too small for it */
     if (notesOn) {
@@ -385,21 +463,30 @@
     const key = px + "|" + maxw;
     let rows = sizes.get(key);
     if (rows) return rows;
+    let plain = true;
+    for (let i = l.first; i < l.first + l.count; i++) if (styleOf(tr.notes[i])) plain = false;
     setFont(ctx, px, true);
     rows = [];
     let row = null;
     for (let i = l.first; i < l.first + l.count; i++) {
-      const raw = tr.notes[i].text;
+      const raw = tr.notes[i].text, st = styleOf(tr.notes[i]);
       const startsWord = i === l.first || /^\s/.test(raw) || /\s$/.test(tr.notes[i - 1].text);
+      if (!plain) setFont(ctx, px, true);
       if (startsWord && row && row.w + ctx.measureText(wordFrom(tr, i, l)).width > maxw && row.notes.length) row = null;
-      if (!row) rows.push((row = { text: "", w: 0, notes: [] }));
+      if (!row) rows.push((row = { text: "", w: 0, notes: [], pieces: [] }));
       const text = row.notes.length ? raw : raw.replace(/^\s+/, "");
+      if (!plain) setFont(ctx, px, true, st !== "");
       const nw = ctx.measureText(text).width;
       row.notes.push({ i, w: nw });
+      row.pieces.push({ text, st, w: nw });
       row.text += text;
       row.w += nw;
     }
-    for (const r of rows) r.text = r.text.replace(/\s+$/, "");
+    for (const r of rows) {
+      r.text = r.text.replace(/\s+$/, "");
+      r.runs = plain ? plainRuns(r.text, r.w) : makeRuns(ctx, r.pieces, px);
+      r.pieces = null;
+    }
     if (sizes.size > 8) sizes.clear();
     sizes.set(key, rows);
     return rows;
@@ -416,7 +503,7 @@
     const b = C.timeBeat(s, t), lh = px * 1.28;
     rows.forEach((r, k) => {
       const x = Math.round(cx - r.w / 2), ry = Math.round(y + k * lh);
-      ctx.drawImage(textImage(r.text, px, "base", current ? "#fff" : "rgba(205,208,214,0.8)"), x - 2, ry - 2);
+      ctx.drawImage(textImage(r.runs, px, "base", current ? "#fff" : "rgba(205,208,214,0.8)"), x - 2, ry - 2);
       if (!current) return;
       let sx = x;
       for (const n of r.notes) {
@@ -429,7 +516,7 @@
         sx += n.w;
       }
       if (sx <= x) return;
-      const lit = textImage(r.text, px, "sung", sung);
+      const lit = textImage(r.runs, px, "sung", sung);
       const sw = Math.min(lit.width, Math.ceil(sx - x) + 2);
       if (sw > 0) ctx.drawImage(lit, 0, 0, sw, lit.height, x - 2, ry - 2, sw, lit.height);
     });
@@ -445,10 +532,11 @@
   function renderPhone(ctx, v) {
     const { song: s, t, x, y, w, h } = v;
     if (v.back) glass(ctx, x, y, w, h, 0);
-    const duet = s.tracks.length === 2, parts = duet ? 2 : 1, ph = h / parts;
+    const duet = s.tracks.length === 2, parts = duet ? 2 : 1, ph = h / parts, alpha0 = ctx.globalAlpha;
     s.tracks.forEach((tr, k) => {
-      const py = y + k * ph, li = C.lineAt(s, tr, t);
+      const py = y + k * ph, li = shownLine(s, tr, t);
       if (li < 0) return;
+      ctx.globalAlpha = alpha0 * fadeOf(s, tr, li, t); /* the last line fades out */
       /* the note lane: the top third, when the area is tall enough for it */
       let ty = py, th = ph;
       if (v.notes && !duet && h > w * 0.75) {
@@ -458,24 +546,46 @@
         ty = py + ph * 0.03 + lh;
         th = ph - (ty - py);
       }
-      /* as big as fits: the line in at most 3 rows and the next in at most 2, within the area */
-      const maxw = w * 0.92, nextLi = !duet && li + 1 < tr.lines.length ? li + 1 : -1;
-      let px = Math.min(w * 0.12, th * 0.2) * (v.scale || 1), rows, nrows = [], npx = 0;
-      for (let tries = 0; tries < 14; tries++) {
-        rows = wrapLine(ctx, tr, li, Math.round(px), maxw);
-        npx = Math.round(px * 0.72);
-        nrows = nextLi >= 0 ? wrapLine(ctx, tr, nextLi, npx, maxw) : [];
-        const need = rows.length * px * 1.28 + (nrows.length ? px * 0.55 + nrows.length * npx * 1.28 : 0);
-        const wide = rows.concat(nrows).some((r) => r.w > maxw); /* one long word */
-        if (rows.length <= 3 && nrows.length <= 2 && need <= th * 0.86 && !wide) break;
-        px *= 0.9;
+      const scale = v.scale || 1, next = li + 1 < tr.lines.length ? li + 1 : -1;
+      let f = fitRows(ctx, tr, li, next, w, th, scale);
+      /* a duet part has half the area: its next line only when that leaves the line big enough */
+      if (duet && next >= 0) {
+        const alone = fitRows(ctx, tr, li, -1, w, th, scale);
+        if (f.px < alone.px * 0.75) f = alone;
       }
-      px = Math.round(px);
-      const need = rows.length * px * 1.28 + (nrows.length ? px * 0.55 + nrows.length * npx * 1.28 : 0);
-      const top = ty + Math.max(px * 0.7, (th - need) / 2);
+      const { px, rows, npx, nrows } = f;
+      const top = ty + Math.max(px * 0.7, (th - f.need) / 2);
       drawRows(ctx, s, tr, li, t, rows, x + w / 2, top, px, SUNG[k], true);
-      if (nrows.length) drawRows(ctx, s, tr, nextLi, t, nrows, x + w / 2, top + rows.length * px * 1.28 + px * 0.55, npx, SUNG[k], false);
+      if (nrows.length) drawRows(ctx, s, tr, li + 1, t, nrows, x + w / 2, top + rows.length * px * 1.28 + px * 0.55, npx, SUNG[k], false);
     });
+    ctx.globalAlpha = alpha0;
+  }
+
+  /* As big as fits: the line in at most 3 rows and the next (nextLi, -1 = none) in at most 2, within
+   * the area's height th. Worked out once per line and area (it measures text). */
+  const fitCache = new WeakMap();
+  function fitRows(ctx, tr, li, nextLi, w, th, scale) {
+    const l = tr.lines[li], maxw = w * 0.92;
+    let fits = fitCache.get(l);
+    if (!fits) fitCache.set(l, (fits = new Map()));
+    const key = nextLi + "|" + w + "|" + th + "|" + scale;
+    let f = fits.get(key);
+    if (f) return f;
+    let px = Math.min(w * 0.12, th * 0.2) * scale, rpx = 0, rows, nrows = [], npx = 0, need = 0;
+    for (let tries = 0; tries < 14; tries++) {
+      rpx = Math.round(px);
+      rows = wrapLine(ctx, tr, li, rpx, maxw);
+      npx = Math.round(px * 0.72);
+      nrows = nextLi >= 0 ? wrapLine(ctx, tr, nextLi, npx, maxw) : [];
+      need = rows.length * px * 1.28 + (nrows.length ? px * 0.55 + nrows.length * npx * 1.28 : 0);
+      const wide = rows.concat(nrows).some((r) => r.w > maxw); /* one long word */
+      if (rows.length <= 3 && nrows.length <= 2 && need <= th * 0.86 && !wide) break;
+      px *= 0.9;
+    }
+    need = rows.length * rpx * 1.28 + (nrows.length ? rpx * 0.55 + nrows.length * npx * 1.28 : 0);
+    if (fits.size > 8) fits.clear();
+    fits.set(key, (f = { px: rpx, rows, npx, nrows, need }));
+    return f;
   }
 
   root.MbxDraw = { render, renderPhone, leadIn };

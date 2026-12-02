@@ -226,9 +226,27 @@ function paintHost() {
  * screen (singers/<this phone>), which shows a chip per singer and the results at the end. */
 let play = null, chartNow = null, sing = null; /* skew (this phone vs the database clock) is kept below */
 
+/* The record's `at` is when the database got it, so each one is late by its own upload time: the
+ * clock runs from the median of the last few (song time minus database time), not just the latest.
+ * A new song, pause or play, a nudge or a jump (a seek) starts afresh. */
+let anchors = [];
+function playChanged(p) {
+  const last = anchors.at(-1);
+  if (!p || !p.playing || typeof p.at !== "number" || typeof p.pos !== "number") return void (anchors = []);
+  const same = last && last.id === p.id && last.nudge === (p.nudge || 0);
+  if (!same || Math.abs(p.pos - (clockOffset() + p.at / 1000)) > 1) anchors = [];
+  anchors.push({ id: p.id, nudge: p.nudge || 0, off: p.pos - p.at / 1000 });
+  if (anchors.length > 3) anchors.shift();
+}
+function clockOffset() {
+  const o = anchors.map((a) => a.off).sort((a, b) => a - b);
+  return o[o.length >> 1]; /* the median of up to 3 (of 2: the larger, i.e. the quicker upload) */
+}
 function songTime() {
   if (!play) return null;
-  return play.playing ? play.pos + (Date.now() + skew - play.at) / 1000 : play.pos;
+  if (!play.playing) return play.pos;
+  const now = (Date.now() + skew) / 1000;
+  return anchors.length ? clockOffset() + now : play.pos + now - play.at / 1000;
 }
 
 function askName() {
@@ -336,7 +354,7 @@ async function startSinging(part) {
   const test = /[?&]testsing=1/.test(location.search); /* the preview: no mic */
   if (!test && !MbxMic.st.on && !(await MbxMic.start())) return toast("Singing needs the mic");
   sing = { id: chartNow.id, part, name, song: chartNow.song, singer: new MbxScore.Singer(chartNow.song, part - 1, songTime() ?? -Infinity), st: { alpha: 0, alphaTarget: 0 }, buf: new Float32Array(2048), rating: "", midi: null, test };
-  sing.end = MbxChart.beatTime(sing.song, Math.max(...sing.song.tracks.map((t) => t.lines.at(-1)?.end || 0)));
+  singEnd();
   sing.timer = setInterval(singTick, MbxScore.STEP * 1000);
   publishSinger(false);
   paintSing();
@@ -344,21 +362,32 @@ async function startSinging(part) {
   paintSingButtons();
 }
 
+/* where this singer's song ends: where the screen says the song stops (play.end, song time), if it
+ * says - e.g. a video shorter than the chart. The chart's #END isn't used: the screen only stops at
+ * it when it's after the last note (app.js songWindow), so it would never take a note away. */
+function singEnd() {
+  const s = sing.song;
+  if (play && play.id === sing.id && typeof play.end === "number") sing.singer.setEnd(play.end);
+  sing.end = sing.singer.lastNote; /* the singer's own last note that counts: the final score comes then */
+  if (!isFinite(sing.end)) sing.end = MbxChart.beatTime(s, Math.max(...s.tracks.map((t) => t.lines.at(-1)?.end || 0)));
+}
+
 function singTick() {
   if (!sing || !play || play.id !== sing.id) return;
   const t = songTime();
   if (t == null) return;
-  if (t > sing.end + 1.2) return stopSinging(true); /* the singing is over: final score */
+  if (t > sing.end + MbxScore.WAIT + 0.1) return stopSinging(true); /* the singing is over: final score */
   if (!play.playing) return;
   let midi = null;
   const an = !sing.test && MbxMic.analyser();
-  if (an && MbxMic.st.on && MbxMic.st.open) {
+  const voice = !!(an && MbxMic.st.on && MbxMic.st.open); /* the gate's open: enough for rap notes */
+  if (voice) {
     an.getFloatTimeDomainData(sing.buf);
-    const p = MbxScore.pitch(sing.buf, MbxMic.context().sampleRate);
-    if (p && p.confidence > 0.75) midi = p.midi;
+    const p = MbxScore.pitch(sing.buf, MbxMic.context().sampleRate); /* only sure pitches come back (dip < 0.15) */
+    if (p) midi = p.midi;
   }
   sing.midi = midi;
-  sing.singer.add(t, midi);
+  sing.singer.add(t, midi, voice);
   const lines = sing.singer.update(t);
   if (lines.length) {
     sing.rating = lines.at(-1).rating;
@@ -708,6 +737,8 @@ window.onUnlocked = async () => {
   });
   db.onValue(db.ref(database, path + "/play"), (snap) => {
     play = snap.val();
+    playChanged(play);
+    if (sing && play && play.id === sing.id) singEnd();
     paintRemote();
     paintNudge();
   });

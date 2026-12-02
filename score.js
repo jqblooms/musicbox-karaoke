@@ -6,20 +6,21 @@
  * notes best - like UltraStar's mic delay setting, but automatic, and per phone.
  *
  * Points as in UltraStar: 9,000 for the notes (golden notes count double, rap notes need only a
- * voice, freestyle notes don't count) and 1,000 for good lines. A note is hit when the voice is
- * within a semitone of it, in any octave. Each line is scored when it's over (plus a moment for
- * the delay), so the delay found by then applies to the whole line.
+ * voice, freestyle notes don't count) and 1,000 for the lines, in proportion to how well each
+ * went. A frame fully hits a note within 0.85 semitones of it (any octave), half at 1.35, none from
+ * 1.85 (UltraStar's medium level, give or take). Each line is scored when it's over (plus the
+ * longest delay we look for), so the delay found by then applies to the whole line.
  *
  *   MbxScore.pitch(samples, sampleRate) -> {midi, confidence} | null        (YIN)
- *   new MbxScore.Singer(song, part)  .add(t, midi|null) for each 20 ms frame (song time t)
+ *   new MbxScore.Singer(song, part, from)  .add(t, midi|null, voice) per frame (song time t; ~20 ms)
  *                                    .update(t) -> lines newly scored [{line, ratio, rating}]
- *                                    .score, .delay */
+ *                                    .setEnd(t) (the song stops early), .lastNote, .score, .delay */
 (function (root) {
   "use strict";
   const C = root.MbxChart;
 
   /* ------------------------------------------------------------------ pitch (YIN) */
-  function pitch(buf, sr, minF = 75, maxF = 1100) {
+  function pitch(buf, sr, minF = 75, maxF = 1100, thr = 0.15) {
     /* halve the rate first (a quarter of the work; voices are well below 6 kHz) */
     const half = new Float32Array(buf.length >> 1);
     for (let i = 0; i < half.length; i++) half[i] = (buf[2 * i] + buf[2 * i + 1]) * 0.5;
@@ -44,7 +45,7 @@
       cm[tau] = run > 0 ? (d[tau] * tau) / run : 1;
     }
     for (let tau = minTau; tau <= maxTau; tau++) {
-      if (cm[tau] < 0.15) {
+      if (cm[tau] < thr) {
         while (tau + 1 <= maxTau && cm[tau + 1] < cm[tau]) tau++;
         best = tau;
         break;
@@ -59,110 +60,183 @@
   }
 
   /* ------------------------------------------------------------------ one singer */
-  const STEP = 0.02; /* seconds per pitch frame */
+  const STEP = 0.02; /* seconds per pitch frame (phones may be slower: notes are judged by the frames that came) */
   const EDGE = 0.04; /* a note counts this much before and after it too: timing never lines up to the frame */
+  const DELAY_MIN = -0.2, DELAY_MAX = 1.2; /* the delays looked for (Bluetooth speakers and slow TVs are late) */
+  const WAIT = DELAY_MAX + EDGE + STEP; /* a line is scored this long after it ends, when even the latest voice is in */
+  const NEAR = 0.85, FAR = 1.85; /* full credit this close (semitones), none from this far, gradually between: tuned against UltraStar medium (its +-1 on rounded pitches is about +-1.5) */
+  const FOLLOW = 0.4; /* the delay is only looked for when at least this share of the heard frames can fit the notes */
+  const JUMP = 1.5, BACK = 1.0; /* the song's time jumping this far forward / back between frames is a seek */
   const RATINGS = [[0.9, "Perfect!"], [0.75, "Great!"], [0.55, "Good"], [0.3, "OK"], [0, "Keep going"]];
 
   class Singer {
     /* from: the song time the singer joined at - lines already under way don't count, so joining
-     * late can still score full marks for the rest */
+     * late can still score full marks for the rest. Seeks work the same way: lines skipped over
+     * don't count, and lines rewound to are sung (and scored) again. */
     constructor(song, part = 0, from = -Infinity) {
       this.song = song;
       this.track = song.tracks[Math.min(part, song.tracks.length - 1)];
       this.delay = 0.15; /* a typical start; it's found while singing */
-      this.frames = []; /* [t, midi|null] */
-      this.done = new Set(); /* lines scored */
+      this.frames = []; /* [t, midi|null, voice] */
+      this.last = null; /* the song time of the latest frame */
+      this.end = Infinity; /* where the song really ends (setEnd): notes after it don't count */
       this.points = 0;
       this.linePoints = 0;
-      /* what a perfect run is worth */
-      this.notes = this.track.notes.map((n) => ({
-        n,
-        t0: C.beatTime(song, n.start),
-        t1: C.beatTime(song, n.start + n.len),
-        w: n.type === "freestyle" ? 0 : n.len * (n.type === "golden" || n.type === "rapgolden" ? 2 : 1),
-      }));
-      const counted = this.track.lines.filter((l, li) => {
-        if (C.beatTime(song, l.start) < from + 0.3) {
-          this.done.add(li);
-          return false;
-        }
-        return this.notes.slice(l.first, l.first + l.count).some((x) => x.w > 0);
+      this.notes = this.track.notes.map((n) => {
+        const w = n.type === "freestyle" ? 0 : n.len * (n.type === "golden" || n.type === "rapgolden" ? 2 : 1);
+        return { n, t0: C.beatTime(song, n.start), t1: C.beatTime(song, n.start + n.len), w, w0: w, rap: n.type === "rap" || n.type === "rapgolden" };
       });
-      this.total = counted.reduce((s, l) => s + this.notes.slice(l.first, l.first + l.count).reduce((a, x) => a + x.w, 0), 0) || 1;
-      this.scoredLines = counted.length || 1;
+      /* state: null = still to come, "out" = doesn't count, {got, bonus} = scored */
+      this.lines = this.track.lines.map((l) => ({ t0: C.beatTime(song, l.start), t1: C.beatTime(song, l.end), notes: this.notes.slice(l.first, l.first + l.count), state: null }));
+      for (const L of this.lines) if (L.t0 < from + 0.3) L.state = "out";
+      this.recount();
+    }
+
+    /* what a perfect run is worth */
+    recount() {
+      let total = 0, lines = 0;
+      for (const L of this.lines) {
+        if (L.state === "out") continue;
+        const w = L.notes.reduce((a, x) => a + x.w, 0);
+        if (w > 0) (total += w), lines++;
+      }
+      this.total = total || 1;
+      this.scoredLines = lines || 1;
     }
 
     get score() {
       return Math.round((9000 * this.points) / this.total + (1000 * this.linePoints) / this.scoredLines);
     }
 
-    add(t, midi) {
-      this.frames.push([t, midi]);
+    /* the end of the last note that counts: the final score can be given then */
+    get lastNote() {
+      let t = -Infinity;
+      for (const x of this.notes) if (x.w > 0 && x.t1 > t) t = x.t1;
+      return t;
+    }
+
+    /* the song ends at t (song time), e.g. a video shorter than the chart: later notes don't count */
+    setEnd(t) {
+      if (!(t > 0) || t === this.end) return;
+      if (!this.notes.some((x) => x.w0 > 0 && x.t0 < t)) return; /* nothing would be left: not believable */
+      this.end = t;
+      for (const L of this.lines) if (!L.state || L.state === "out") for (const x of L.notes) x.w = x.t0 < t ? x.w0 : 0;
+      this.recount();
+    }
+
+    /* a frame: midi (or null when no pitch was found) and whether a voice is there at all (the mic's
+     * gate open) - rap notes need only that */
+    add(t, midi, voice = midi != null) {
+      if (this.last != null) {
+        if (t - this.last > JUMP) this.skipped(this.last, t);
+        else if (this.last - t > BACK) this.rewound(t);
+      }
+      this.last = t;
+      this.frames.push([t, midi, !!voice]);
       if (this.frames.length > 3000) this.frames.splice(0, 1000); /* the last minute is plenty */
     }
 
-    hit(x, midi) {
-      if (midi == null) return false;
-      if (x.n.type === "rap" || x.n.type === "rapgolden") return true;
-      const d = (((midi - x.n.pitch) % 12) + 12) % 12; /* any octave */
-      return Math.min(d, 12 - d) <= 1.0;
+    /* the song jumped forward from a to b: lines skipped over don't count (as if joined late) */
+    skipped(a, b) {
+      const from = a - Math.max(0, this.delay);
+      for (const L of this.lines) if (!L.state && L.t1 > from && L.t0 < b + 0.3) L.state = "out";
+      this.recount();
+    }
+
+    /* the song went back to b: what was sung from there is forgotten, and those lines are open again */
+    rewound(b) {
+      this.frames = this.frames.filter((f) => f[0] < b);
+      for (const L of this.lines) {
+        if (L.t0 < b || !L.state) continue;
+        if (L.state !== "out") (this.points -= L.state.got), (this.linePoints -= L.state.bonus);
+        L.state = null;
+        for (const x of L.notes) x.w = x.t0 < this.end ? x.w0 : 0;
+      }
+      this.recount();
+    }
+
+    /* how much a frame is worth for a note, 0..1 */
+    hit(x, midi, voice) {
+      if (x.rap) return voice || midi != null ? 1 : 0;
+      if (midi == null) return 0;
+      const d = (((midi - x.n.pitch) % 12) + 12) % 12, e = Math.min(d, 12 - d); /* any octave */
+      return e <= NEAR ? 1 : e >= FAR ? 0 : (FAR - e) / (FAR - NEAR);
     }
 
     /* how well the recent singing fits the notes when shifted by d seconds */
     fit(d, since) {
+      const ns = this.notes;
       let hits = 0, j = 0;
-      for (const [t, midi] of this.frames) {
-        if (t < since || midi == null) continue;
+      for (const [t, midi, voice] of this.frames) {
+        if (t < since || (midi == null && !voice)) continue;
         const ts = t - d;
-        while (j < this.notes.length && this.notes[j].t1 < ts) j++;
-        if (j > 0 && this.notes[j - 1].t1 >= ts) j--;
-        const x = this.notes[j];
-        if (x && x.w > 0 && ts >= x.t0 - EDGE && ts <= x.t1 + EDGE && this.hit(x, midi)) hits++;
+        while (j < ns.length && ns[j].t1 + EDGE < ts) j++;
+        while (j > 0 && ns[j - 1].t1 + EDGE >= ts) j--;
+        let c = 0;
+        for (let k = j; k < ns.length && ns[k].t0 - EDGE <= ts; k++) if (ns[k].w > 0 && ts <= ns[k].t1 + EDGE) c = Math.max(c, this.hit(ns[k], midi, voice));
+        hits += c;
       }
       return hits;
     }
 
-    /* keep the shift that fits best, if it's clearly better than the current one */
+    /* move to the shift that fits best, if it's clearly better than the current one: the middle of
+     * the shifts that fit about as well (the notes' slack makes a plateau around the true delay) */
     findDelay(now) {
-      const since = now - 25;
-      let best = this.delay, bestHits = this.fit(this.delay, since);
-      for (let d = -0.2; d <= 0.8001; d += 0.02) {
-        const h = this.fit(d, since);
-        if (h > bestHits * 1.12 + 2) {
-          best = d;
-          bestHits = h;
-        }
+      const since = now - 25, ds = [], hs = [];
+      for (let i = 0, d = DELAY_MIN; d <= DELAY_MAX + 1e-4; i++, d = DELAY_MIN + i * 0.02) ds.push(d), hs.push(this.fit(d, since));
+      let top = 0;
+      for (let i = 1; i < hs.length; i++) if (hs[i] > hs[top]) top = i;
+      const near = hs[top] * 0.97;
+      /* singing that doesn't follow the tune (wrong song, chatter, noise) has no delay to find, and
+       * picking the luckiest shift for it would only flatter it */
+      const heard = this.frames.reduce((n, f) => n + (f[0] >= since && (f[1] != null || f[2]) ? 1 : 0), 0);
+      if (hs[top] < 12 || hs[top] < heard * FOLLOW || this.fit(this.delay, since) >= near) return; /* (or the current one is on the plateau: stay) */
+      let a = top, b = top;
+      while (a > 0 && hs[a - 1] >= near) a--;
+      while (b < hs.length - 1 && hs[b + 1] >= near) b++;
+      this.delay = ds[(a + b) >> 1];
+    }
+
+    /* a note, 0..1: its hits (the edges being slack) against the frames that actually came during
+     * it - so a phone that manages a frame every 30-40 ms scores the same as one at 20 ms */
+    judge(x) {
+      const a = x.t0 - EDGE, b = x.t1 + EDGE;
+      const fs = this.frames;
+      let got = 0, during = 0, lo = 0, hi = fs.length;
+      while (lo < hi) { /* the frames are in time order (give or take the clock's small corrections) */
+        const mid = (lo + hi) >> 1;
+        if (fs[mid][0] - this.delay < a - 0.5) lo = mid + 1;
+        else hi = mid;
       }
-      if (bestHits >= 12) this.delay = best;
+      for (let i = lo; i < fs.length; i++) {
+        const [t, midi, voice] = fs[i], ts = t - this.delay;
+        if (ts >= b + 0.5) break;
+        if (ts < a || ts >= b) continue;
+        if (ts >= x.t0 && ts < x.t1) during++;
+        got += this.hit(x, midi, voice);
+      }
+      return Math.min(1, got / Math.max(1, during));
     }
 
     /* score the lines that have ended (plus the longest delay we allow) */
     update(now) {
       const out = [];
-      const lines = this.track.lines;
-      for (let li = 0; li < lines.length; li++) {
-        if (this.done.has(li)) continue;
-        const end = C.beatTime(this.song, lines[li].end);
-        if (now < end + 0.9) break;
+      for (let li = 0; li < this.lines.length; li++) {
+        const L = this.lines[li];
+        if (L.state) continue;
+        if (now < L.t1 + WAIT) break;
         if (!out.length) this.findDelay(now);
-        this.done.add(li);
         let got = 0, worth = 0;
-        for (const x of this.notes.slice(lines[li].first, lines[li].first + lines[li].count)) {
+        for (const x of L.notes) {
           if (!x.w) continue;
-          const want = Math.max(1, Math.round((x.t1 - x.t0) / STEP));
-          let hits = 0;
-          for (const [t, midi] of this.frames) {
-            const ts = t - this.delay;
-            if (ts >= x.t0 - EDGE && ts < x.t1 + EDGE && this.hit(x, midi)) hits++;
-          }
-          const ratio = Math.min(1, hits / want);
-          got += x.w * ratio;
+          got += x.w * this.judge(x);
           worth += x.w;
         }
+        const ratio = worth ? got / worth : 0, bonus = Math.max(0, Math.min(1, ratio)); /* as UltraStar: in proportion */
+        L.state = { got, bonus };
         if (!worth) continue;
-        const ratio = got / worth;
         this.points += got;
-        this.linePoints += Math.max(0, Math.min(1, (ratio - 0.4) / 0.5));
+        this.linePoints += bonus;
         out.push({ line: li, ratio, rating: RATINGS.find(([r]) => ratio >= r)[1] });
       }
       return out;
@@ -174,5 +248,5 @@
     }
   }
 
-  root.MbxScore = { pitch, Singer, STEP };
+  root.MbxScore = { pitch, Singer, STEP, WAIT };
 })(typeof globalThis !== "undefined" ? globalThis : this);

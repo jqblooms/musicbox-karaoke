@@ -120,6 +120,7 @@ async function playSong(rec) {
   showLoading(rec, "Starting the video…");
   /* auto: an algorithm's suggestion nobody chose - a phone's pick may jump in over it */
   cur = { rec, song, yt, by: rec.by || "", auto: !!rec.auto, offset: yt === rec.v ? song.videogap : 0, nudge: 0, played: 0, ended: false, st: { alpha: 0, alphaTarget: 0 } };
+  Object.assign(cur, songWindow(song, cur.offset), { startTry: 0, startTries: 0 });
   sponsorUse(yt);
   listenNudge(cur);
   publishNow();
@@ -161,7 +162,47 @@ function onStateChange(e) {
   $("pauseScreen").hidden = s !== YT.PlayerState.PAUSED || !cur;
   if (clock.playing) hideLoading(), sendCap();
   publishPlay();
+  if (clock.playing) startSeek();
   if (s === YT.PlayerState.ENDED) endSong();
+}
+
+/* #START / #END: where the chart says the song begins and ends (song time, seconds; chart.js keeps
+ * both in seconds). Nonsense is ignored: a start after the first sung note (some charts wrote
+ * milliseconds), an end before the last sung note or before the start. In video time (+ offset). */
+function songWindow(song, offset) {
+  let first = Infinity, last = 0;
+  for (const tr of song.tracks)
+    for (const n of tr.notes) {
+      first = Math.min(first, MbxChart.beatTime(song, n.start));
+      last = Math.max(last, MbxChart.beatTime(song, n.start + n.len));
+    }
+  const s = +song.start || 0, e = +song.end || 0;
+  const start = s > 0 && s < first ? s : 0;
+  const end = e > 0 && e >= last && e > start ? e : 0;
+  return { startTo: start ? start + offset : 0, endAt: end ? end + offset : 0 };
+}
+
+/* jump to #START once the video plays (an ad in the way: tried again once the song's time moves) */
+function startSeek() {
+  if (!cur || !cur.startTo || !player || !player.seekTo || !clock.playing) return;
+  const raw = player.getCurrentTime() || 0, now = performance.now();
+  if (raw >= cur.startTo - 1.5) return void (cur.startTo = 0); /* there (or they've moved on already) */
+  if (stalledSince && now - stalledSince > 1500) return; /* an ad */
+  const dur = player.getDuration?.() || 0;
+  if ((dur > 0 && cur.startTo >= dur - 1) || cur.startTries >= 4) return void (cur.startTo = 0);
+  if (now - cur.startTry < 1500) return;
+  cur.startTry = now;
+  cur.startTries++;
+  seekVideo(cur.startTo);
+}
+
+/* every seek: the lyrics' clock follows at once, and the phones are told (a quick burst) */
+function seekVideo(t) {
+  if (!player || !player.seekTo) return;
+  player.seekTo(t, true);
+  /* YouTube reports the new time a moment later: run on from the target until it does */
+  Object.assign(clock, { raw: player.getCurrentTime?.() || 0, val: t, at: performance.now(), out: t });
+  publishBurst();
 }
 
 /* the song is over: the results if anyone sang, then the next one */
@@ -193,8 +234,8 @@ setInterval(() => {
     return next();
   }
   const d = player.getDuration() || 0, t = player.getCurrentTime() || 0;
-  /* 20 s before the end: the next song's lyrics, ready (they load in the background) */
-  if (d > 0 && d - t < 20 && !cur.prefetched) {
+  /* 20 s before the end (#END's, if it has one): the next song's lyrics, ready (they load in the background) */
+  if (d > 0 && Math.min(d, cur.endAt || d) - t < 20 && !cur.prefetched) {
     cur.prefetched = true;
     const n = upNext()[0];
     if (n) chartText(n.id).catch(() => {});
@@ -203,6 +244,18 @@ setInterval(() => {
   stillAtEnd = d > 0 && d - t < 1.2 && !clock.playing ? stillAtEnd + 1 : 0;
   if (stillAtEnd >= 2) endSong();
 }, 1000);
+
+/* #START not reached yet (an ad, a slow seek): try again; #END reached: the song is over */
+setInterval(() => {
+  if (!cur || cur.ended || !player || !player.getCurrentTime || !clock.playing) return;
+  if (cur.startTo) return startSeek();
+  if (cur.endAt && videoTime() >= cur.endAt) {
+    try {
+      player.stopVideo(); /* as if the video had ended (stopped, not paused: no pause screen) */
+    } catch {}
+    endSong();
+  }
+}, 250);
 
 function onError(e) {
   /* 2 bad id, 5 HTML5 problem, 100 removed/private, 101/150 embedding not allowed (age-restricted
@@ -294,7 +347,7 @@ setInterval(() => {
     sponsor.seen.add(g.u);
     const dur = player.getDuration?.() || 0;
     const to = dur > 0 ? Math.min(g.e, dur - 0.05) : g.e;
-    if (to > t + 0.05) player.seekTo(to, true);
+    if (to > t + 0.05) seekVideo(to);
     break;
   }
 }, 250);
@@ -642,14 +695,14 @@ document.addEventListener("keydown", (e) => {
     toast(`Volume ${settings.volume}%`);
   }
   else if (e.key === "/") (e.preventDefault(), $("q").focus());
-  else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && player && cur) player.seekTo(Math.max(0, videoTime() + (e.key === "ArrowLeft" ? -5 : 5)), true);
+  else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && player && cur) seekVideo(Math.max(0, videoTime() + (e.key === "ArrowLeft" ? -5 : 5)));
 });
 /* clicking the word map seeks (the strip along the bottom of the video) */
 $("mapHit").addEventListener("click", (e) => {
   if (!player || !cur) return;
   const r = $("stage").getBoundingClientRect(), u = Math.max(r.height / 1080, 0.4);
   const x0 = r.left + 24 * u, w = r.width - 48 * u, dur = player.getDuration?.() || 0;
-  if (dur > 0) player.seekTo(Math.max(0, Math.min(1, (e.clientX - x0) / w)) * dur, true);
+  if (dur > 0) seekVideo(Math.max(0, Math.min(1, (e.clientX - x0) / w)) * dur);
 });
 
 /* ------------------------------------------------------------------ drawing */
@@ -879,22 +932,62 @@ function takeRemote(key) {
 function publishPlay() {
   if (!hosted || !cur || !player || !player.getCurrentTime) return;
   const { db, database } = hosted.fb;
+  const ref = db.ref(database, hosted.path + "/play");
+  /* the database stamps `at` when the write arrives, so pos is sent a little ahead (the upload
+   * delay, measured below) - while playing; paused, the song's time doesn't move */
+  const sent = Date.now() + skewHost, playing = !!clock.playing;
+  const pos = Math.max(0, videoTime() - cur.offset + cur.nudge) + (playing ? upDelay() / 1000 : 0);
   const v = {
     id: cur.rec.id,
-    pos: Math.max(0, videoTime() - cur.offset + cur.nudge), /* lyrics time, with the song's timing nudge */
-    playing: !!clock.playing,
+    pos, /* lyrics time, with the song's timing nudge */
+    playing,
     at: db.serverTimestamp(),
   };
   /* the volume and nudge for the phones' remotes - unless the database's rules are older and refuse them */
   const extra = playPlain ? {} : { vol: settings.muted ? 0 : settings.volume, nudge: cur.nudge };
-  db.set(db.ref(database, hosted.path + "/play"), { ...v, ...extra }).catch(() => {
-    if (playPlain) return;
-    playPlain = true;
-    db.set(db.ref(database, hosted.path + "/play"), v).catch(() => {});
-  });
+  db.set(ref, { ...v, ...extra })
+    .then(() => measureDelay(db, ref, pos, sent))
+    .catch(() => {
+      if (playPlain) return;
+      playPlain = true;
+      db.set(ref, v).catch(() => {});
+    });
 }
 let playPlain = false;
 setInterval(() => clock.playing && publishPlay(), 3000);
+
+/* after a seek, a skip or the jump to #START: now, and again as YouTube settles, so the phones
+ * re-anchor at once (as UltraStar Play does) */
+let burstTimers = [];
+function publishBurst() {
+  for (const t of burstTimers) clearTimeout(t);
+  publishPlay();
+  burstTimers = [setTimeout(publishPlay, 250), setTimeout(publishPlay, 1000)];
+}
+
+/* The upload delay: our server-clock time when pos was read (Date.now() + Firebase's
+ * .info/serverTimeOffset) against the `at` the database stored. One read-back at a time; the
+ * median of the last few, 0..1.5 s. */
+const delays = [];
+let measuring = false;
+function measureDelay(db, ref, pos, sent) {
+  if (measuring || !skewKnown) return;
+  measuring = true;
+  db.get(ref)
+    .then((snap) => {
+      const v = snap.val();
+      if (!v || v.pos !== pos || typeof v.at !== "number") return; /* written over since */
+      delays.push(Math.max(0, Math.min(1500, v.at - sent)));
+      if (delays.length > 9) delays.shift();
+    })
+    .catch(() => {})
+    .finally(() => (measuring = false));
+}
+function upDelay() {
+  if (!delays.length) return 0;
+  const s = [...delays].sort((a, b) => a - b);
+  return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+}
 
 /* ------------------------------------------------------------------ singers (phones scoring themselves) */
 const singers = new Map(); /* uid -> {name, part, score, rating, song, final} */
@@ -1034,10 +1127,10 @@ function listenNudge(c) {
 
 /* ------------------------------------------------------------------ phones as remotes
  * Phones send next / previous / play-pause / volume; the strip along the top says who did what. */
-let skewHost = 0, hostSince = 0;
+let skewHost = 0, skewKnown = false, hostSince = 0;
 function listenCommands(fb, path) {
   const { db, database } = fb;
-  db.onValue(db.ref(database, ".info/serverTimeOffset"), (snap) => (skewHost = snap.val() || 0));
+  db.onValue(db.ref(database, ".info/serverTimeOffset"), (snap) => ((skewHost = snap.val() || 0), (skewKnown = true)));
   hostSince = Date.now();
   db.onChildAdded(db.ref(database, path + "/cmd"), (snap) => {
     const v = snap.val();
@@ -1066,7 +1159,7 @@ function runCommand(v) {
     const prevId = mode.history[mode.history.length - 2], prev = prevId && MbxRecommend.info(songs, [prevId])[0];
     if (videoTime() - cur.offset > 10 || !prev) {
       act(`${who} restarted "${cur.rec.title}"`);
-      player.seekTo(0, true);
+      seekVideo(songWindow(cur.song, cur.offset).startTo); /* the song's start (#START, if it has one) */
     } else {
       act(`${who} went back to "${prev.title}"`);
       mode.history.pop();
@@ -1325,7 +1418,7 @@ if (TV) {
       if (k === "Enter" || k === " ") togglePlay();
       else if (k === "ArrowDown") tvOpen("side");
       else if (k === "ArrowUp") tvOpen("menu");
-      else if ((k === "ArrowLeft" || k === "ArrowRight") && player) player.seekTo(Math.max(0, videoTime() + (k === "ArrowLeft" ? -10 : 10)), true);
+      else if ((k === "ArrowLeft" || k === "ArrowRight") && player) seekVideo(Math.max(0, videoTime() + (k === "ArrowLeft" ? -10 : 10)));
       else return;
       handled();
     },
