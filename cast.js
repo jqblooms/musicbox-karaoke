@@ -67,7 +67,10 @@ async function castReceived(ctx, sender, m) {
 /* ------------------------------------------------------------------ the sender (Chrome, Edge) */
 let castSession = null;
 function castSetup() {
-  if (!CAST_APP_ID || TV || CAST_RECEIVER || CLIENT || ANDROID_APP || !window.chrome) return;
+  if (!CAST_APP_ID || TV || CAST_RECEIVER) return;
+  /* the Android app on a phone: Cast is done by the app itself (Cast.kt) - see the click handler */
+  if (ANDROID_APP) return void ($("castBtn").hidden = false);
+  if (CLIENT || !window.chrome) return; /* the Windows/Mac apps are Firefox: no Cast there */
   window.__onGCastApiAvailable = (ok) => {
     if (!ok) return;
     const ctx = cast.framework.CastContext.getInstance();
@@ -105,6 +108,9 @@ function castConnected(s) {
 }
 
 $("castBtn").addEventListener("click", () => {
+  /* in the Android app: the app catches this address (it never leaves the phone), lists the
+   * Chromecasts, sends the key to the TV and opens the TV's songbook here */
+  if (ANDROID_APP) return void (location.href = `musicbox://cast?k=${b64url.enc(keyBytes)}&kids=${kids ? 1 : 0}`);
   const ctx = cast.framework.CastContext.getInstance();
   const s = ctx.getCurrentSession();
   if (s) castConnected(s);
