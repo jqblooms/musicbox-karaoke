@@ -7,6 +7,9 @@ const TV = new URLSearchParams(location.search).get("tv") === "1"; /* TV mode (t
 /* the Windows app (?client=1, remembered): the page is all there is, so no links out of it */
 if (new URLSearchParams(location.search).get("client") === "1") store("mbxClient", true);
 const CLIENT = store("mbxClient") === true;
+/* the Android app on a phone or tablet (?app=android): pop-up windows don't open there */
+if (new URLSearchParams(location.search).get("app") === "android") store("mbxAndroid", true);
+const ANDROID_APP = store("mbxAndroid") === true;
 
 /* "Download app": Windows or Android - not inside the apps themselves */
 $("dlBtn").hidden = TV || CLIENT;
@@ -25,7 +28,7 @@ const SIGNIN = "https://accounts.google.com/ServiceLogin?service=youtube&continu
   encodeURIComponent("https://www.youtube.com/signin?action_handle_signin=true&next=%2F");
 let gWin = null;
 function signIn() {
-  if (TV) return void (location.href = SIGNIN);
+  if (TV || ANDROID_APP) return void (location.href = SIGNIN); /* the app brings this page back */
   gWin = window.open(SIGNIN, "mbxGoogle", "width=520,height=720");
   if (!gWin) return toast("Allow pop-ups for this page, then try again");
   $("gSheet").hidden = false;
@@ -43,7 +46,7 @@ $("gBtn").addEventListener("click", signIn);
 $("gDone").addEventListener("click", () => signedIn(true));
 $("gCancel").addEventListener("click", () => signedIn(false));
 $("tvSignin").addEventListener("click", signIn);
-if (TV && document.referrer.includes("youtube.com")) toast("Signed in - age-restricted songs can play now");
+if ((TV || ANDROID_APP) && document.referrer.includes("youtube.com")) toast("Signed in - age-restricted songs can play now");
 
 /* ------------------------------------------------------------------ state: queue, history, taste */
 const st = store("mbxWeb") || {};
