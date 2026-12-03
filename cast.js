@@ -110,15 +110,68 @@ function castConnected(s) {
 }
 
 $("castBtn").addEventListener("click", () => {
-  /* in the Android app: the app catches this address (it never leaves the phone), lists the
-   * Chromecasts, sends the key to the TV and opens the TV's songbook here */
-  if (ANDROID_APP) return void (location.href = `musicbox://cast?k=${b64url.enc(keyBytes)}&kids=${kids ? 1 : 0}`);
+  /* in the Android app: mirroring - the app switches to the full TV view (landscape) and opens
+   * Android's Screen Cast; the TV shows what the phone draws, ads blocked (KaraokeActivity) */
+  if (ANDROID_APP) return void (location.href = "musicbox://mirror");
   if (CLIENT) return void helperOpen();
-  const ctx = cast.framework.CastContext.getInstance();
-  const s = ctx.getCurrentSession();
-  if (s) castConnected(s);
-  else ctx.requestSession().catch(() => {});
+  castChoice(() => {
+    const ctx = cast.framework.CastContext.getInstance();
+    const s = ctx.getCurrentSession();
+    if (s) castConnected(s);
+    else ctx.requestSession().catch(() => {});
+  });
 });
+
+/* ------------------------------------------------------------------ mirroring or casting directly
+ * Mirroring works best: this device draws everything (the video with its ad blocker, the lyrics, the QR
+ * code) and the TV shows that picture. Casting directly runs YouTube on the Chromecast itself, where
+ * ads can't be blocked. */
+const MIRROR = new URLSearchParams(location.search).get("mirror") === "1";
+function castChoice(direct) {
+  const android = /Android/.test(navigator.userAgent);
+  const back = el("div", "name-sheet"), card = el("div", "name-card dl-card");
+  const opt = (cls, title, small, run) => {
+    const b = el("button", "btn dl-opt " + cls);
+    b.type = "button";
+    b.append(el("b", "", title), el("small", "", small));
+    b.addEventListener("click", run);
+    return b;
+  };
+  const cancel = el("button", "btn", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", () => back.remove());
+  card.append(
+    el("b", "", "Show it on a TV"),
+    el("span", "", "Mirroring shows what this device draws: the video (ads blocked if this browser blocks them), the lyrics and the QR code."),
+    opt("blue", android ? "Mirror this phone (best)" : "Mirror this tab (best)",
+      android ? "The TV view opens; then swipe down and tap Screen Cast" : "The TV view opens; then Chrome's ⋮ menu → Cast…",
+      () => (location.href = new URL("index.html?tv=1&mirror=1", location.href).href)),
+    opt("", "Cast straight to the TV", "The TV plays YouTube itself, so its ads can't be blocked", () => (back.remove(), direct())),
+    cancel,
+  );
+  back.append(card);
+  back.addEventListener("click", (e) => e.target === back && back.remove());
+  document.body.append(back);
+}
+
+/* the TV view opened for mirroring in a browser: how to start it, and the way back */
+if (MIRROR && TV && !ANDROID_APP && !CAST_RECEIVER) {
+  const android = /Android/.test(navigator.userAgent);
+  const back = el("div", "name-sheet"), card = el("div", "name-card dl-card");
+  const ok = el("button", "btn blue", "OK"), leave = el("button", "btn", "Back to the normal view");
+  ok.type = leave.type = "button";
+  ok.addEventListener("click", () => back.remove());
+  leave.addEventListener("click", () => (location.href = new URL("index.html", location.href).href));
+  card.append(
+    el("b", "", "Now mirror this to the TV"),
+    el("span", "", android
+      ? "Swipe down from the top of the screen, tap Screen Cast (or Smart View, Cast), and pick your TV. Keep this phone on this page."
+      : "Open Chrome's ⋮ menu, choose Cast…, pick your TV (Sources: Cast tab). Then press F11 here for full screen."),
+    ok, leave,
+  );
+  back.append(card);
+  document.body.append(back);
+}
 
 /* ------------------------------------------------------------------ the sender in the Windows/Mac apps
  * Their launcher starts a small Cast helper (desktop-client/casthelper) next to Firefox and opens this

@@ -4,6 +4,19 @@
 (function (root) {
   "use strict";
   const C = root.MbxChart;
+  /* Older browsers (a Chromecast's, older TVs and phones) have no canvas roundRect (Chrome 99+): without
+   * it every lyrics frame failed, so the video played with no lyrics. The same shape from arcs. */
+  const P2D = root.CanvasRenderingContext2D && root.CanvasRenderingContext2D.prototype;
+  if (P2D && !P2D.roundRect)
+    P2D.roundRect = function (x, y, w, h, r) {
+      r = Math.max(0, Math.min(+r || 0, Math.abs(w) / 2, Math.abs(h) / 2));
+      this.moveTo(x + r, y);
+      this.arcTo(x + w, y, x + w, y + h, r);
+      this.arcTo(x + w, y + h, x, y + h, r);
+      this.arcTo(x, y + h, x, y, r);
+      this.arcTo(x, y, x + w, y, r);
+      this.closePath();
+    };
   const FONT = '"Helvetica Neue", Helvetica, Arial, "Segoe UI", sans-serif';
   const BLUE = ["#76b2ff", "#1c62de"], PINK = ["#ffb4d2", "#dc4682"], GOLD = ["#ffe278", "#dea018"];
   const SUNG = ["#6eb2ff", "#ff96be"];

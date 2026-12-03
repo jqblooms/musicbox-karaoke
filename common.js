@@ -7,6 +7,18 @@
  * settings. A page defines window.onUnlocked() and calls start(). */
 "use strict";
 
+/* older browsers (a Chromecast's, older TVs): Array .at() is Chrome 92+ */
+if (!Array.prototype.at)
+  Object.defineProperty(Array.prototype, "at", {
+    value(i) {
+      i = Math.trunc(i) || 0;
+      if (i < 0) i += this.length;
+      return i < 0 || i >= this.length ? undefined : this[i];
+    },
+    writable: true,
+    configurable: true,
+  });
+
 const $ = (id) => document.getElementById(id);
 const b64 = {
   enc: (u8) => btoa(String.fromCharCode(...u8)),
