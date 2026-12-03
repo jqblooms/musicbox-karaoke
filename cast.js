@@ -14,7 +14,7 @@
  * address https://jqblooms.github.io/musicbox-karaoke/?tv=1&cast=1). Empty: no Cast button at all. */
 "use strict";
 
-const CAST_APP_ID = "";
+const CAST_APP_ID = "5BFF5025"; /* registered 3 Dec 2026, unpublished: only on registered Chromecasts */
 const CAST_NS = "urn:x-cast:uk.musicbox.karaoke";
 const CAST_RECEIVER = new URLSearchParams(location.search).get("cast") === "1";
 
