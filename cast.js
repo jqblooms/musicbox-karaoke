@@ -108,6 +108,8 @@ async function streamSignal(m, reply) {
   if (m.type === "ice") {
     const s = stream;
     if (!s || !m.candidate) return; /* ("" or none: the end of the phone's candidates) */
+    const typ = (/ typ (\w+)/.exec(String(m.candidate)) || [])[1] || "?";
+    s.diag.remote[typ] = (s.diag.remote[typ] || 0) + 1;
     const c = { candidate: String(m.candidate), sdpMid: m.sdpMid ?? null, sdpMLineIndex: m.sdpMLineIndex ?? null };
     if (c.sdpMid == null && c.sdpMLineIndex == null) c.sdpMLineIndex = 0;
     if (!s.remoteSet) return void s.iceQ.push(c);
@@ -123,6 +125,12 @@ async function streamSignal(m, reply) {
   await s.pc.setLocalDescription(await s.pc.createAnswer());
   if (stream !== s) return;
   reply({ type: "stream-answer", sdp: s.pc.localDescription.sdp });
+  s.diag.answered = true;
+  /* candidates that came inside the phone's offer (not trickled) count too */
+  for (const typ of String(m.sdp || "").match(/a=candidate:[^\r\n]* typ (\w+)/g) || []) {
+    const t = / typ (\w+)/.exec(typ)[1];
+    s.diag.remote[t] = (s.diag.remote[t] || 0) + 1;
+  }
 }
 
 function streamStart(reply) {
@@ -139,13 +147,30 @@ function streamStart(reply) {
     pc, reply, dc: null, iceQ: [], remoteSet: false, layer, video, msg, tap,
     ms: null, sb: null, ops: [], parts: new Map(), initParts: new Map(), ready: new Map(), next: null, gapAt: 0,
     started: false, lastT: -1, lastTAt: 0, timers: [], n: { frags: 0, bytes: 0, appends: 0, seeks: 0, dropped: 0 },
+    diag: { local: {}, remote: {}, answered: false },
   };
   stream = s;
   window.mbxStream = s; /* (for tests) */
   pc.onicecandidate = (e) => {
     const c = e.candidate;
-    if (c && c.candidate) reply({ type: "ice", candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex });
+    if (c && c.candidate) {
+      const typ = (/ typ (\w+)/.exec(c.candidate) || [])[1] || "?";
+      s.diag.local[typ] = (s.diag.local[typ] || 0) + 1;
+      reply({ type: "ice", candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex });
+    }
   };
+  /* while connecting: what's happening, on the TV (so a failed connection says why) */
+  const t0 = Date.now();
+  s.timers.push(setInterval(() => {
+    if (stream !== s || s.dc?.readyState === "open") return;
+    const d = s.diag, list = (o) => Object.entries(o).map(([k, n]) => `${n} ${k}`).join(", ") || "none";
+    let text = `Connecting to the phone… (link: ${pc.iceConnectionState}; this TV: ${list(d.local)}; from the phone: ${list(d.remote)}${d.answered ? "" : "; no answer sent yet"})`;
+    if (Date.now() - t0 > 15000)
+      text += d.remote.host || d.remote.srflx
+        ? " - the phone and this TV can't reach each other directly. Are they on the same Wi-Fi (not a guest network)? Some routers keep devices apart."
+        : " - nothing has arrived from the phone. Try Stop on the phone and cast again.";
+    msg.textContent = text;
+  }, 500));
   const gone = () => stream === s && /^(failed|closed)$/.test(pc.connectionState || pc.iceConnectionState) && streamStop();
   pc.onconnectionstatechange = pc.oniceconnectionstatechange = gone;
   pc.ondatachannel = (e) => e.channel.label === "av" && streamChannel(s, e.channel);
