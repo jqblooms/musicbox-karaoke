@@ -62,7 +62,7 @@
   /* ------------------------------------------------------------------ one singer */
   const STEP = 0.02; /* seconds per pitch frame (phones may be slower: notes are judged by the frames that came) */
   const EDGE = 0.04; /* a note counts this much before and after it too: timing never lines up to the frame */
-  const DELAY_MIN = -0.2, DELAY_MAX = 1.2; /* the delays looked for (Bluetooth speakers and slow TVs are late) */
+  const DELAY_MIN = -0.2, DELAY_MAX = 2.0; /* the delays looked for (Bluetooth speakers, slow TVs and streaming to a TV are late) */
   const WAIT = DELAY_MAX + EDGE + STEP; /* a line is scored this long after it ends, when even the latest voice is in */
   const NEAR = 0.85, FAR = 1.85; /* full credit this close (semitones), none from this far, gradually between: tuned against UltraStar medium (its +-1 on rounded pitches is about +-1.5) */
   const FOLLOW = 0.4; /* the delay is only looked for when at least this share of the heard frames can fit the notes */

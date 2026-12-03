@@ -444,3 +444,14 @@ body.lyrics-full { overflow: hidden; }
 .cast-row small { font-size: 13px; color: #6b7380; }
 .name-card .cast-row:hover b, .cast-row:hover small { color: #fff; }
 .cast-empty { padding: 26px 16px; text-align: center; color: #6b7380; font-size: 15px; line-height: 2; }
+
+/* ------------------------------------------------------------------ stream mode on the Chromecast (cast.js):
+ * a phone's picture, full screen over everything; the karaoke screen behind is hidden */
+.stream-layer { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 2147483000; background: #000;
+  display: flex; align-items: center; justify-content: center; }
+.stream-layer video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.stream-msg { position: absolute; left: 0; right: 0; bottom: 12%; text-align: center; color: #c8cdd6;
+  font: 22px var(--font); text-shadow: 0 1px 2px #000; pointer-events: none; }
+.stream-msg:empty { display: none; }
+.stream-tap { position: absolute; padding: 14px 28px; font-size: 20px; }
+body.streaming #lock, body.streaming #app { visibility: hidden; }

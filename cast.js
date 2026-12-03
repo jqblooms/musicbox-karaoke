@@ -11,7 +11,8 @@
  * Messages: namespace NS, JSON - {type: "unlock", k: base64url key, kids: bool} to the TV,
  * {type: "session", url} back.
  * CAST_APP_ID: the app id from the Google Cast SDK Developer Console (a "Custom Receiver" with the
- * address https://jqblooms.github.io/musicbox-karaoke/?tv=1&cast=1). Empty: no Cast button at all. */
+ * address https://jqblooms.github.io/musicbox-karaoke/?tv=1&cast=1). Empty: no Cast button at all.
+ * Stream mode (below): instead of unlocking, a phone can send its own picture of the karaoke screen. */
 "use strict";
 
 const CAST_APP_ID = "5BFF5025"; /* registered 3 Dec 2026, unpublished: only on registered Chromecasts */
@@ -19,9 +20,28 @@ const CAST_NS = "urn:x-cast:uk.musicbox.karaoke";
 const CAST_RECEIVER = new URLSearchParams(location.search).get("cast") === "1";
 
 /* ------------------------------------------------------------------ the receiver (on the Chromecast) */
-if (CAST_RECEIVER) {
+const CAST_WAITING = "Waiting for a phone or computer to cast to this screen…";
+/* development only: ?tv=1&cast=1&streamtest=ws://127.0.0.1:41900 - the same messages over a test
+ * relay's WebSocket instead of Cast (only to this computer or the local network) */
+const STREAM_TEST = (() => {
+  const u = new URLSearchParams(location.search).get("streamtest");
+  if (!u) return null;
+  try {
+    const a = new URL(u);
+    const h = a.hostname.replace(/^\[|\]$/g, "");
+    const local = /^(localhost|127\.\d+\.\d+\.\d+|::1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(h);
+    return /^wss?:$/.test(a.protocol) && local ? a.href : null;
+  } catch {
+    return null;
+  }
+})();
+if (CAST_RECEIVER && STREAM_TEST) {
   $("lockForm").hidden = true;
-  $("lockMsg").textContent = "Waiting for a phone or computer to cast to this screen…";
+  $("lockMsg").textContent = CAST_WAITING;
+  setTimeout(streamTestConnect, 0); /* (after this file has run) */
+} else if (CAST_RECEIVER) {
+  $("lockForm").hidden = true;
+  $("lockMsg").textContent = CAST_WAITING;
   loadScript("https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js")
     .then(() => {
       const c = cast.framework, ctx = c.CastReceiverContext.getInstance();
@@ -46,7 +66,8 @@ function castWhenHosted() {
 
 async function castReceived(ctx, sender, m) {
   if (typeof m === "string") m = JSON.parse(m);
-  if (!m || m.type !== "unlock") return;
+  if (m && /^(stream-offer|stream-stop|ice)$/.test(m.type)) return streamSignal(m, (o) => ctx.sendCustomMessage(CAST_NS, sender, o));
+  if (!m || m.type !== "unlock" || stream) return; /* (streaming from a phone: this screen doesn't host) */
   if (!keyBytes) {
     const raw = b64url.dec(String(m.k || ""));
     meta = meta || (await metaReady);
@@ -62,6 +83,310 @@ async function castReceived(ctx, sender, m) {
   }
   await castWhenHosted();
   ctx.sendCustomMessage(CAST_NS, sender, { type: "session", url: songbookUrl() });
+}
+
+/* ------------------------------------------------------------------ stream mode (on the Chromecast)
+ * A phone (the Android app) draws the karaoke TV view itself, off screen, with its ad blocker, and
+ * sends it here as fragmented MP4 (H.264 + AAC) over a WebRTC data channel; this screen just plays
+ * it (Media Source Extensions) - YouTube never runs on the Chromecast. Signaling on CAST_NS (or the
+ * test relay's WebSocket), JSON:
+ *   phone -> TV {type: "stream-offer", sdp}, TV -> phone {type: "stream-answer", sdp},
+ *   both ways {type: "ice", candidate, sdpMid, sdpMLineIndex}, phone -> TV {type: "stream-stop"}.
+ * Data channel "av", binary, first byte the kind:
+ *   1 JSON {mime, width, height[, mode: "sequence"]} (first; again = the phone's encoder restarted)
+ *   2 the init segment (ftyp + moov), whole      5 the init segment in parts (the kind-3 header)
+ *   3 [u32 BE fragment seq][u16 BE part][u16 BE part count][<= 16 KB of moof + mdat]
+ *   4 JSON {t: the phone's lyrics time} (not used here)
+ * TV -> phone, text: {type: "stats", buffer: seconds buffered ahead of what's shown} every 2 s
+ * (and {type: "error", why} when this TV can't play the phone's format). */
+const STREAM_ICE = [{ urls: "stun:stun.l.google.com:19302" }];
+const STREAM_LEAD = 0.4; /* the aim: this far behind the newest video (0.3 - 0.6 s) */
+let stream = null;
+
+async function streamSignal(m, reply) {
+  if (m.type === "stream-stop") return streamStop();
+  if (m.type === "ice") {
+    const s = stream;
+    if (!s || !m.candidate) return; /* ("" or none: the end of the phone's candidates) */
+    const c = { candidate: String(m.candidate), sdpMid: m.sdpMid ?? null, sdpMLineIndex: m.sdpMLineIndex ?? null };
+    if (c.sdpMid == null && c.sdpMLineIndex == null) c.sdpMLineIndex = 0;
+    if (!s.remoteSet) return void s.iceQ.push(c);
+    return s.pc.addIceCandidate(c).catch((e) => console.warn("[stream] ice", e));
+  }
+  /* an offer: a new stream (replacing any other) */
+  streamStop();
+  const s = streamStart(reply);
+  await s.pc.setRemoteDescription({ type: "offer", sdp: String(m.sdp || "") });
+  if (stream !== s) return;
+  s.remoteSet = true;
+  for (const c of s.iceQ.splice(0)) s.pc.addIceCandidate(c).catch((e) => console.warn("[stream] ice", e));
+  await s.pc.setLocalDescription(await s.pc.createAnswer());
+  if (stream !== s) return;
+  reply({ type: "stream-answer", sdp: s.pc.localDescription.sdp });
+}
+
+function streamStart(reply) {
+  const pc = new RTCPeerConnection({ iceServers: STREAM_ICE });
+  const layer = el("div", "stream-layer"), video = el("video"), msg = el("div", "stream-msg", "Connecting to the phone…");
+  const tap = el("button", "btn blue stream-tap", "Tap to start");
+  video.playsInline = true;
+  video.disableRemotePlayback = true;
+  tap.type = "button";
+  tap.hidden = true;
+  tap.addEventListener("click", () => streamPlay(s));
+  layer.append(video, msg, tap);
+  const s = {
+    pc, reply, dc: null, iceQ: [], remoteSet: false, layer, video, msg, tap,
+    ms: null, sb: null, ops: [], parts: new Map(), initParts: new Map(), ready: new Map(), next: null, gapAt: 0,
+    started: false, lastT: -1, lastTAt: 0, timers: [], n: { frags: 0, bytes: 0, appends: 0, seeks: 0, dropped: 0 },
+  };
+  stream = s;
+  window.mbxStream = s; /* (for tests) */
+  pc.onicecandidate = (e) => {
+    const c = e.candidate;
+    if (c && c.candidate) reply({ type: "ice", candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex });
+  };
+  const gone = () => stream === s && /^(failed|closed)$/.test(pc.connectionState || pc.iceConnectionState) && streamStop();
+  pc.onconnectionstatechange = pc.oniceconnectionstatechange = gone;
+  pc.ondatachannel = (e) => e.channel.label === "av" && streamChannel(s, e.channel);
+  /* only one picture and one sound: the karaoke screen behind stops and hides */
+  document.body.classList.add("streaming");
+  streamQuiet();
+  document.body.append(layer);
+  s.timers.push(setInterval(() => streamTick(s), 250));
+  return s;
+}
+
+/* the karaoke screen's own player (if this screen had been unlocked) stays paused while streaming */
+function streamQuiet() {
+  try {
+    if (typeof player !== "undefined" && player?.getPlayerState?.() === 1) player.pauseVideo();
+  } catch {}
+}
+
+function streamStop() {
+  const s = stream;
+  if (!s) return;
+  stream = null;
+  for (const t of s.timers) clearInterval(t);
+  try {
+    s.dc?.close();
+  } catch {}
+  try {
+    s.pc.close();
+  } catch {}
+  s.video.pause();
+  s.video.removeAttribute("src");
+  s.video.load();
+  s.layer.remove();
+  document.body.classList.remove("streaming");
+  if (!keyBytes) {
+    $("lockMsg").className = "lock-msg";
+    $("lockMsg").textContent = CAST_WAITING;
+  }
+}
+
+function streamChannel(s, dc) {
+  s.dc = dc;
+  dc.binaryType = "arraybuffer";
+  dc.onmessage = (e) => {
+    if (stream !== s || typeof e.data === "string") return;
+    try {
+      streamData(s, new Uint8Array(e.data));
+    } catch (err) {
+      console.warn("[stream]", err);
+    }
+  };
+  dc.onclose = () => stream === s && streamStop();
+  s.msg.textContent = "Starting…";
+  s.timers.push(setInterval(() => streamSend(s, { type: "stats", buffer: Math.round(streamAhead(s) * 1000) / 1000 }), 2000));
+}
+
+function streamSend(s, o) {
+  try {
+    if (s.dc && s.dc.readyState === "open") s.dc.send(JSON.stringify(o));
+  } catch {}
+}
+
+/* [kind][u32 seq][u16 part][u16 count][bytes]: the whole thing once every part is in, else null */
+function streamPart(map, u8) {
+  const d = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const seq = d.getUint32(1), part = d.getUint16(5), count = d.getUint16(7);
+  let f = map.get(seq);
+  if (!f) map.set(seq, (f = { n: count, got: 0, parts: new Array(count), at: Date.now() }));
+  if (part >= f.n || f.parts[part]) return null;
+  f.parts[part] = u8.subarray(9);
+  if (++f.got < f.n) return null;
+  map.delete(seq);
+  let len = 0;
+  for (const p of f.parts) len += p.length;
+  const out = new Uint8Array(len);
+  for (let i = 0, o = 0; i < f.parts.length; o += f.parts[i].length, i++) out.set(f.parts[i], o);
+  return { seq, bytes: out };
+}
+
+const isFtyp = (u8, at) => u8.length >= at + 8 && String.fromCharCode(u8[at + 4], u8[at + 5], u8[at + 6], u8[at + 7]) === "ftyp";
+
+function streamData(s, u8) {
+  const kind = u8[0];
+  s.n.bytes += u8.length;
+  if (kind === 1) return streamMedia(s, JSON.parse(new TextDecoder().decode(u8.subarray(1))));
+  if (kind === 2 && (isFtyp(u8, 1) || !isFtyp(u8, 9))) return void s.ops.push(u8.slice(1));
+  if (kind === 2 || kind === 5) {
+    const f = streamPart(s.initParts, u8);
+    if (f) s.ops.push(f.bytes);
+    return void streamPump(s);
+  }
+  if (kind === 3) {
+    const f = streamPart(s.parts, u8);
+    if (!f) return;
+    s.n.frags++;
+    if (s.next === null) s.next = f.seq;
+    if (f.seq < s.next) return void s.n.dropped++; /* too late: skipped */
+    s.ready.set(f.seq, f.bytes);
+    streamOrder(s);
+  }
+  /* kind 4 (the phone's lyrics time): not needed here */
+}
+
+/* fragments go in by sequence number; one that never completes (the phone dropped it) is given up
+ * after a second, or when four later ones are waiting */
+function streamOrder(s) {
+  const take = () => {
+    while (s.ready.has(s.next)) {
+      s.ops.push(s.ready.get(s.next));
+      s.ready.delete(s.next++);
+      s.gapAt = 0;
+    }
+  };
+  take();
+  if (s.ready.size) {
+    s.gapAt = s.gapAt || Date.now();
+    if (s.ready.size >= 4 || Date.now() - s.gapAt > 1000) {
+      const first = Math.min(...s.ready.keys());
+      s.n.dropped += first - s.next;
+      s.next = first;
+      for (const k of s.parts.keys()) if (k < first) s.parts.delete(k);
+      take();
+    }
+  }
+  streamPump(s);
+}
+
+/* kind 1: (a new) MediaSource for the phone's format */
+function streamMedia(s, info) {
+  const mime = String(info.mime || "");
+  const v = s.video;
+  if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {
+    s.msg.textContent = "This TV can't play the phone's video.";
+    return streamSend(s, { type: "error", why: "unsupported: " + mime });
+  }
+  s.ops = [];
+  s.sb = null;
+  s.parts.clear();
+  s.initParts.clear();
+  s.ready.clear();
+  s.next = null;
+  s.started = false;
+  const ms = new MediaSource();
+  s.ms = ms;
+  v.src = URL.createObjectURL(ms);
+  ms.addEventListener("sourceopen", () => {
+    if (s.ms !== ms || stream !== s) return;
+    try {
+      const sb = ms.addSourceBuffer(mime);
+      sb.mode = info.mode === "sequence" ? "sequence" : "segments"; /* the phone's timestamps run on */
+      sb.addEventListener("updateend", () => streamPump(s));
+      sb.addEventListener("error", () => console.warn("[stream] SourceBuffer error"));
+      s.sb = sb;
+      streamPump(s);
+    } catch (e) {
+      s.msg.textContent = "This TV can't play the phone's video.";
+      streamSend(s, { type: "error", why: String(e?.message || e) });
+    }
+  }, { once: true });
+}
+
+/* one append (or removal) at a time */
+function streamPump(s) {
+  const sb = s.sb;
+  if (!sb || sb.updating || !s.ops.length || s.ms.readyState !== "open") return;
+  const op = s.ops[0];
+  try {
+    if (op.remove) sb.remove(op.remove[0], op.remove[1]);
+    else sb.appendBuffer(op);
+    s.ops.shift();
+    if (!op.remove) s.n.appends++;
+  } catch (e) {
+    if (e.name === "QuotaExceededError" && sb.buffered.length) {
+      /* full: let the oldest go (keeping 10 s), then try again; nothing to let go - skip it */
+      const from = sb.buffered.start(0), to = s.video.currentTime - 10;
+      if (to > from + 0.5) return void sb.remove(from, to);
+    }
+    console.warn("[stream] append", e);
+    s.ops.shift();
+    s.n.dropped++;
+  }
+}
+
+/* seconds buffered ahead of what's showing */
+function streamAhead(s) {
+  const b = s.video.buffered;
+  return b.length ? Math.max(0, b.end(b.length - 1) - s.video.currentTime) : 0;
+}
+
+function streamPlay(s) {
+  if (s.playing) return;
+  const p = s.video.play();
+  if (!p) return;
+  s.playing = true;
+  p.then(() => (s.tap.hidden = true)).catch(() => {
+    /* a desktop test browser wants a click first; on the Chromecast it's simply tried again */
+    if (STREAM_TEST) s.tap.hidden = false;
+  }).then(() => (s.playing = false));
+}
+
+/* four times a second: keep close behind the newest video (the live edge) */
+function streamTick(s) {
+  streamQuiet();
+  if (s.ready.size) streamOrder(s);
+  const v = s.video, b = v.buffered;
+  if (!b.length) return;
+  const start = b.start(b.length - 1), end = b.end(b.length - 1), now = Date.now();
+  if (!s.started) {
+    if (end - start < STREAM_LEAD) return;
+    s.started = true;
+    s.msg.textContent = "";
+    v.currentTime = Math.max(start, end - STREAM_LEAD);
+    return streamPlay(s);
+  }
+  if (v.paused && !s.tap.hidden) return; /* (waiting for "Tap to start": it jumps up after) */
+  const ahead = end - v.currentTime;
+  if (v.currentTime < start - 0.05 || ahead > 1.0) {
+    /* behind (or in a gap): jump up */
+    v.currentTime = Math.max(start, end - STREAM_LEAD);
+    v.playbackRate = 1;
+    s.n.seeks++;
+  } else v.playbackRate = ahead > 0.6 ? 1.04 : ahead < 0.2 ? 0.97 : 1; /* gently, so it isn't heard */
+  if (v.paused) {
+    if (s.tap.hidden) streamPlay(s);
+  } else if (v.currentTime !== s.lastT) (s.lastT = v.currentTime), (s.lastTAt = now);
+  else if (now - s.lastTAt > 1000 && ahead > 0.3) {
+    /* stuck with video to play: nudge */
+    v.currentTime = Math.min(end - 0.1, v.currentTime + 0.1);
+    s.lastTAt = now;
+    s.n.seeks++;
+  }
+  /* only the last few seconds are kept (a Chromecast has little memory) */
+  if (v.currentTime - b.start(0) > 15 && !s.ops.some((o) => o.remove)) s.ops.push({ remove: [b.start(0), v.currentTime - 10] }), streamPump(s);
+}
+
+/* the test relay (development): the same messages as Cast, over a WebSocket */
+function streamTestConnect() {
+  const ws = new WebSocket(STREAM_TEST);
+  const ctx = { sendCustomMessage: (ns, sender, o) => ws.readyState === 1 && ws.send(JSON.stringify(o)) };
+  ws.onmessage = (e) => typeof e.data === "string" && castReceived(ctx, "test", e.data).catch((err) => console.warn("[cast]", err));
+  ws.onclose = () => setTimeout(streamTestConnect, 2000);
 }
 
 /* ------------------------------------------------------------------ the sender (Chrome, Edge) */
@@ -112,7 +437,14 @@ function castConnected(s) {
 $("castBtn").addEventListener("click", () => {
   /* in the Android app: mirroring - the app switches to the full TV view (landscape) and opens
    * Android's Screen Cast; the TV shows what the phone draws, ads blocked (KaraokeActivity) */
-  if (ANDROID_APP) return void (location.href = "musicbox://mirror");
+  if (ANDROID_APP) {
+    /* streaming: the app draws this device's own TV screen off screen (it hosts the session kept in
+     * mbxSession) and sends it to the Chromecast; this view becomes that screen's songbook. The app
+     * also offers mirroring instead. Never leaves the phone: the app catches musicbox:// itself. */
+    let s = store("mbxSession");
+    if (!s) store("mbxSession", (s = newSessionId()));
+    return void (location.href = `musicbox://stream?s=${encodeURIComponent(s)}&k=${b64url.enc(keyBytes)}`);
+  }
   if (CLIENT) return void helperOpen();
   castChoice(() => {
     const ctx = cast.framework.CastContext.getInstance();
