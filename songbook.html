@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Songbook">
-<link rel="stylesheet" href="style.css?v=1796278076616">
+<link rel="stylesheet" href="style.css?v=1796278259021">
 </head>
 <body class="songbook">
   <section id="lock" class="lock">
@@ -28,7 +28,14 @@
   </section>
 
   <section id="app" class="sbapp" hidden>
-    <header class="nav"><span class="nav-title">Songbook</span><span><span id="kidsBadge" class="kids-badge" hidden>Child-friendly</span><span id="hostState" class="host-state">Connecting…</span></span></header>
+    <header class="nav"><span class="nav-title">Songbook</span><span><span id="kidsBadge" class="kids-badge" hidden>Child-friendly</span><span id="hostState" class="host-state">Connecting…</span> <button id="castBtn" class="btn small nav-dl" type="button" hidden title="Show the karaoke on a TV with a Chromecast">Cast</button></span></header>
+    <!-- Cast in the Windows/Mac apps (cast.js): the Chromecasts their Cast helper found -->
+    <div id="castSheet" class="name-sheet pl-sheet" hidden>
+      <div class="name-card pl-card cast-card">
+        <div class="pl-head"><b>Cast to a TV</b><button type="button" id="castClose" class="btn small">Cancel</button></div>
+        <div id="castList" class="pl-body"></div>
+      </div>
+    </div>
     <div class="sbcontent">
       <div id="noSession" class="group pad" hidden>
         <p><b>Scan the QR code on the karaoke screen</b> to pick songs for it. This page needs the screen's code to know where to send them.</p>
@@ -134,12 +141,13 @@
     </div>
   </section>
 
-  <script src="chart.js?v=1796278076616"></script>
-  <script src="draw.js?v=1796278076616"></script>
-  <script src="score.js?v=1796278076616"></script>
-  <script src="recommend.js?v=1796278076616"></script>
-  <script src="common.js?v=1796278076616"></script>
-  <script src="mic.js?v=1796278076616"></script>
-  <script src="songbook.js?v=1796278076616"></script>
+  <script src="chart.js?v=1796278259021"></script>
+  <script src="draw.js?v=1796278259021"></script>
+  <script src="score.js?v=1796278259021"></script>
+  <script src="recommend.js?v=1796278259021"></script>
+  <script src="common.js?v=1796278259021"></script>
+  <script src="mic.js?v=1796278259021"></script>
+  <script src="songbook.js?v=1796278259021"></script>
+  <script src="cast.js?v=1796278259021"></script>
 </body>
 </html>

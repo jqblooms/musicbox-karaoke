@@ -763,6 +763,21 @@ window.onUnlocked = async () => {
   paintNow();
 };
 
+/* ------------------------------------------------------------------ Cast (cast.js, shared with the karaoke page)
+ * From the songbook too: the TV becomes a karaoke screen of its own and this phone its songbook. */
+const TV = false;
+const CLIENT = store("mbxClient") === true;
+const ANDROID_APP = store("mbxAndroid") === true;
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = res;
+    s.onerror = () => rej(new Error("couldn't load " + src));
+    document.head.appendChild(s);
+  });
+}
+
 start().catch((e) => {
   $("lockMsg").className = "lock-msg bad";
   $("lockMsg").textContent = "Couldn't load the songs: " + e.message;

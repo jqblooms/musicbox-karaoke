@@ -103,7 +103,7 @@ function castConnected(s) {
       player?.stopVideo?.();
     } catch {}
     toast("Casting - opening the songbook for the TV");
-    setTimeout(() => (location.href = m.url), 600);
+    setTimeout(() => (castOpen(m.url)), 600);
   });
   toast("Connecting to the TV…");
   s.sendMessage(CAST_NS, { type: "unlock", k: b64url.enc(keyBytes), kids }).catch((e) => toast("Couldn't reach the TV: " + (e?.description || e)));
@@ -225,7 +225,7 @@ async function helperCast(d) {
       player?.stopVideo?.();
     } catch {}
     toast("Casting - opening the songbook for the TV");
-    return void setTimeout(() => (location.href = m.url), 600);
+    return void setTimeout(() => (castOpen(m.url)), 600);
   }
   toast(m?.why || "The TV didn't answer - try again");
 }
@@ -233,3 +233,10 @@ async function helperCast(d) {
 $("castClose").addEventListener("click", () => ($("castSheet").hidden = true));
 $("castSheet").addEventListener("click", (e) => e.target === $("castSheet") && ($("castSheet").hidden = true));
 castSetup();
+
+/* open the TV's songbook - a reload when only the #s= part changes (already on the songbook page) */
+function castOpen(url) {
+  const same = new URL(url).pathname === location.pathname;
+  location.href = url;
+  if (same) location.reload();
+}
