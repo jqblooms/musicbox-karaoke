@@ -7,7 +7,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>musicbox karaoke</title>
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1796260990138">
+<link rel="stylesheet" href="style.css?v=1796274007866">
 </head>
 <body>
   <!-- the lock: the songs are encrypted; the password unlocks them here, in the browser -->
@@ -33,6 +33,7 @@
         <input id="q" type="search" placeholder="Search karaoke songs" autocomplete="off" spellcheck="false">
         <div id="results" class="results" hidden></div>
       </div>
+      <button id="castBtn" class="btn small nav-dl" type="button" hidden title="Show the karaoke on a TV with a Chromecast">Cast</button>
       <button id="gBtn" class="btn small nav-dl" type="button" title="Some videos (age-restricted ones) only play when this screen is signed in to YouTube"><span class="long">Sign in with Google</span><span class="short">Sign in</span></button>
       <button id="dlBtn" class="btn small nav-dl" type="button" hidden><span class="long">Download app</span><span class="short">App</span></button>
     </header>
@@ -172,10 +173,11 @@
     </main>
   </section>
 
-  <script src="chart.js?v=1796260990138"></script>
-  <script src="draw.js?v=1796260990138"></script>
-  <script src="recommend.js?v=1796260990138"></script>
-  <script src="common.js?v=1796260990138"></script>
-  <script src="app.js?v=1796260990138"></script>
+  <script src="chart.js?v=1796274007866"></script>
+  <script src="draw.js?v=1796274007866"></script>
+  <script src="recommend.js?v=1796274007866"></script>
+  <script src="common.js?v=1796274007866"></script>
+  <script src="app.js?v=1796274007866"></script>
+  <script src="cast.js?v=1796274007866"></script>
 </body>
 </html>
