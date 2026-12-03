@@ -436,3 +436,11 @@ body.lyrics-full { overflow: hidden; }
 .tip-app span { font-size: 14px; color: #4c566c; }
 .nav-dl .short { display: none; }
 @media (max-width: 600px) { .nav-dl .long { display: none; } .nav-dl .short { display: inline; } .nav { gap: 8px; padding: 0 8px; } }
+
+/* ------------------------------------------------------------------ Cast in the Windows/Mac apps (cast.js) */
+.cast-card { width: min(380px, 100%); }
+.cast-row { flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; min-height: 54px; padding: 8px 16px; }
+.name-card .cast-row b { font-size: 17px; color: #2c3d55; }
+.cast-row small { font-size: 13px; color: #6b7380; }
+.name-card .cast-row:hover b, .cast-row:hover small { color: #fff; }
+.cast-empty { padding: 26px 16px; text-align: center; color: #6b7380; font-size: 15px; line-height: 2; }

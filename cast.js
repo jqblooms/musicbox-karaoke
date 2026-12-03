@@ -70,7 +70,9 @@ function castSetup() {
   if (!CAST_APP_ID || TV || CAST_RECEIVER) return;
   /* the Android app on a phone: Cast is done by the app itself (Cast.kt) - see the click handler */
   if (ANDROID_APP) return void ($("castBtn").hidden = false);
-  if (CLIENT || !window.chrome) return; /* the Windows/Mac apps are Firefox: no Cast there */
+  /* the Windows/Mac apps are Firefox (no Google Cast): their Cast helper does it - see below */
+  if (CLIENT) return void helperSetup();
+  if (!window.chrome) return;
   window.__onGCastApiAvailable = (ok) => {
     if (!ok) return;
     const ctx = cast.framework.CastContext.getInstance();
@@ -111,9 +113,123 @@ $("castBtn").addEventListener("click", () => {
   /* in the Android app: the app catches this address (it never leaves the phone), lists the
    * Chromecasts, sends the key to the TV and opens the TV's songbook here */
   if (ANDROID_APP) return void (location.href = `musicbox://cast?k=${b64url.enc(keyBytes)}&kids=${kids ? 1 : 0}`);
+  if (CLIENT) return void helperOpen();
   const ctx = cast.framework.CastContext.getInstance();
   const s = ctx.getCurrentSession();
   if (s) castConnected(s);
   else ctx.requestSession().catch(() => {});
 });
+
+/* ------------------------------------------------------------------ the sender in the Windows/Mac apps
+ * Their launcher starts a small Cast helper (desktop-client/casthelper) next to Firefox and opens this
+ * page with &ch=<port>-<token>: the helper answers on http://127.0.0.1:<port> (only with the token).
+ *   GET /ping, GET /devices -> [{id, name, model}], POST /cast {device, k, kids} -> the TV's answer,
+ *   {type: "session", url} or {type: "error", why} - the same messages as above, carried by the helper. */
+let helper = null; /* {base, tok} */
+let helperBusy = false;
+
+function helperFetch(path, opts = {}, ms = 5000) {
+  return fetch(helper.base + path, {
+    ...opts,
+    cache: "no-store",
+    headers: { "X-Musicbox-Token": helper.tok, ...(opts.body ? { "Content-Type": "application/json" } : {}) },
+    signal: AbortSignal.timeout(ms),
+  }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`helper: ${r.status}`))));
+}
+
+async function helperSetup() {
+  let ch = new URLSearchParams(location.search).get("ch");
+  try {
+    if (ch) sessionStorage.setItem("mbxCh", ch);
+    else ch = sessionStorage.getItem("mbxCh");
+  } catch {}
+  const m = /^(\d{2,5})-([0-9a-f]{32})$/.exec(ch || "");
+  if (!m) return;
+  helper = { base: `http://127.0.0.1:${m[1]}`, tok: m[2] };
+  for (let i = 0; i < 5; i++) {
+    /* the helper starts alongside Firefox: give it a moment */
+    try {
+      if ((await helperFetch("/ping", {}, 2000)).ok) return void ($("castBtn").hidden = false);
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+function helperList(devs, looking) {
+  const list = $("castList");
+  list.replaceChildren();
+  if (!devs.length) {
+    const p = document.createElement("div");
+    p.className = "cast-empty";
+    p.textContent = looking ? "Looking for TVs…" : "No Chromecasts found. Is the TV on, and on the same Wi-Fi?";
+    if (!looking) {
+      const again = document.createElement("button");
+      again.type = "button";
+      again.className = "btn small";
+      again.textContent = "Look again";
+      again.addEventListener("click", () => helperOpen());
+      p.append(document.createElement("br"), again);
+    }
+    return void list.append(p);
+  }
+  for (const d of devs) {
+    const row = document.createElement("div");
+    row.className = "row cast-row";
+    const b = document.createElement("b");
+    b.textContent = d.name || "Chromecast";
+    const s = document.createElement("small");
+    s.textContent = d.model || "";
+    row.append(b, s);
+    row.addEventListener("click", () => helperCast(d));
+    list.append(row);
+  }
+}
+
+let helperLook = 0;
+async function helperOpen() {
+  if (!helper) return;
+  if (!keyBytes) return toast("Unlock the songs first, then cast");
+  if (helperBusy) return toast("Connecting to the TV…");
+  const look = ++helperLook;
+  $("castSheet").hidden = false;
+  helperList([], true);
+  for (let i = 0; i < 2; i++) {
+    let devs = [];
+    try {
+      devs = await helperFetch("/devices", {}, 8000);
+    } catch {}
+    if (look !== helperLook || $("castSheet").hidden) return;
+    if (devs.length || i === 1) return helperList(devs, false);
+    await new Promise((r) => setTimeout(r, 3000)); /* none yet: once more */
+    if (look !== helperLook || $("castSheet").hidden) return;
+  }
+}
+
+async function helperCast(d) {
+  if (helperBusy) return;
+  helperBusy = true;
+  $("castSheet").hidden = true;
+  toast("Connecting to the TV…");
+  const still = setInterval(() => toast("Connecting to the TV…"), 2400); /* the TV can take a while */
+  let m;
+  try {
+    m = await helperFetch("/cast", { method: "POST", body: JSON.stringify({ device: d.id, k: b64url.enc(keyBytes), kids }) }, 120000);
+  } catch (e) {
+    m = { type: "error", why: "Couldn't reach the TV: " + (e?.message || e) };
+  }
+  clearInterval(still);
+  helperBusy = false;
+  if (m?.type === "session" && /^https:\/\/jqblooms\.github\.io\/musicbox-karaoke\/songbook\.html#s=/.test(m.url || "")) {
+    /* the TV is the karaoke screen now: this page becomes its songbook */
+    try {
+      player?.stopVideo?.();
+    } catch {}
+    toast("Casting - opening the songbook for the TV");
+    return void setTimeout(() => (location.href = m.url), 600);
+  }
+  toast(m?.why || "The TV didn't answer - try again");
+}
+
+$("castClose").addEventListener("click", () => ($("castSheet").hidden = true));
+$("castSheet").addEventListener("click", (e) => e.target === $("castSheet") && ($("castSheet").hidden = true));
 castSetup();

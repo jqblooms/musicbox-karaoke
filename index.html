@@ -7,7 +7,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>musicbox karaoke</title>
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1796274800834">
+<link rel="stylesheet" href="style.css?v=1796278076616">
 </head>
 <body>
   <!-- the lock: the songs are encrypted; the password unlocks them here, in the browser -->
@@ -57,6 +57,13 @@
         <b>Sign in with Google</b>
         <span>Sign in in the window that opened. Some videos (age-restricted ones) only play once this screen is signed in to YouTube. Then press Done.</span>
         <div class="name-btns"><button type="button" id="gCancel" class="btn">Cancel</button><button type="button" id="gDone" class="btn blue">Done</button></div>
+      </div>
+    </div>
+    <!-- Cast in the Windows/Mac apps (cast.js): the Chromecasts their Cast helper found -->
+    <div id="castSheet" class="name-sheet pl-sheet" hidden>
+      <div class="name-card pl-card cast-card">
+        <div class="pl-head"><b>Cast to a TV</b><button type="button" id="castClose" class="btn small">Cancel</button></div>
+        <div id="castList" class="pl-body"></div>
       </div>
     </div>
     <!-- the apps: the karaoke screen on its own, with ads blocked -->
@@ -173,11 +180,11 @@
     </main>
   </section>
 
-  <script src="chart.js?v=1796274800834"></script>
-  <script src="draw.js?v=1796274800834"></script>
-  <script src="recommend.js?v=1796274800834"></script>
-  <script src="common.js?v=1796274800834"></script>
-  <script src="app.js?v=1796274800834"></script>
-  <script src="cast.js?v=1796274800834"></script>
+  <script src="chart.js?v=1796278076616"></script>
+  <script src="draw.js?v=1796278076616"></script>
+  <script src="recommend.js?v=1796278076616"></script>
+  <script src="common.js?v=1796278076616"></script>
+  <script src="app.js?v=1796278076616"></script>
+  <script src="cast.js?v=1796278076616"></script>
 </body>
 </html>
