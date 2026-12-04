@@ -147,7 +147,7 @@ function streamStart(reply) {
     pc, reply, dc: null, iceQ: [], remoteSet: false, layer, video, msg, tap,
     ms: null, sb: null, ops: [], parts: new Map(), initParts: new Map(), ready: new Map(), next: null, gapAt: 0,
     started: false, lastT: -1, lastTAt: 0, timers: [], n: { frags: 0, bytes: 0, appends: 0, seeks: 0, dropped: 0 },
-    diag: { local: {}, remote: {}, answered: false },
+    diag: { local: {}, remote: {}, answered: false, channels: [] },
   };
   stream = s;
   window.mbxStream = s; /* (for tests) */
@@ -162,18 +162,33 @@ function streamStart(reply) {
   /* while connecting: what's happening, on the TV (so a failed connection says why) */
   const t0 = Date.now();
   s.timers.push(setInterval(() => {
-    if (stream !== s || s.dc?.readyState === "open") return;
+    if (stream !== s || s.n.frags > 0) return; /* the picture is coming: nothing to explain */
     const d = s.diag, list = (o) => Object.entries(o).map(([k, n]) => `${n} ${k}`).join(", ") || "none";
-    let text = `Connecting to the phone… (link: ${pc.iceConnectionState}; this TV: ${list(d.local)}; from the phone: ${list(d.remote)}${d.answered ? "" : "; no answer sent yet"})`;
-    if (Date.now() - t0 > 15000)
-      text += d.remote.host || d.remote.srflx
-        ? " - the phone and this TV can't reach each other directly. Are they on the same Wi-Fi (not a guest network)? Some routers keep devices apart."
-        : " - nothing has arrived from the phone. Try Stop on the phone and cast again.";
+    const linked = /^(connected|completed)$/.test(pc.iceConnectionState);
+    let text;
+    if (linked) {
+      /* the Wi-Fi link works: what about the picture channel? */
+      text = `Connected to the phone, waiting for the picture (channels: ${d.channels.join(", ") || "none yet"}; ` +
+        `channel state: ${s.dc ? s.dc.readyState : "-"}; sctp: ${pc.sctp ? pc.sctp.state : "?"}; received: ${s.n.bytes} bytes)`;
+      if (Date.now() - t0 > 15000)
+        text += !d.channels.length
+          ? " - the phone hasn't opened its picture channel. Stop on the phone and cast again; if it keeps happening, tell musicbox's maker what this says."
+          : " - the channel is open but nothing is arriving: the phone may not be able to encode video. Tell musicbox's maker what this says.";
+    } else {
+      text = `Connecting to the phone… (link: ${pc.iceConnectionState}; this TV: ${list(d.local)}; from the phone: ${list(d.remote)}${d.answered ? "" : "; no answer sent yet"})`;
+      if (Date.now() - t0 > 15000)
+        text += d.remote.host || d.remote.srflx
+          ? " - the phone and this TV can't reach each other directly. Are they on the same Wi-Fi (not a guest network)? Some routers keep devices apart."
+          : " - nothing has arrived from the phone. Try Stop on the phone and cast again.";
+    }
     msg.textContent = text;
   }, 500));
   const gone = () => stream === s && /^(failed|closed)$/.test(pc.connectionState || pc.iceConnectionState) && streamStop();
   pc.onconnectionstatechange = pc.oniceconnectionstatechange = gone;
-  pc.ondatachannel = (e) => e.channel.label === "av" && streamChannel(s, e.channel);
+  pc.ondatachannel = (e) => {
+    s.diag.channels.push(JSON.stringify(e.channel.label));
+    if (e.channel.label === "av") streamChannel(s, e.channel);
+  };
   /* only one picture and one sound: the karaoke screen behind stops and hides */
   document.body.classList.add("streaming");
   streamQuiet();
