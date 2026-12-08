@@ -97,10 +97,13 @@ async function castReceived(ctx, sender, m) {
  *   2 the init segment (ftyp + moov), whole      5 the init segment in parts (the kind-3 header)
  *   3 [u32 BE fragment seq][u16 BE part][u16 BE part count][<= 16 KB of moof + mdat]
  *   4 JSON {t: the phone's lyrics time} (not used here)
- * TV -> phone, text: {type: "stats", buffer: seconds buffered ahead of what's shown} every 2 s
+ * TV -> phone, text: {type: "stats", buffer: seconds buffered ahead of what's shown, dropped, total: the
+ * video's dropped / total frames so far, seeks: jumps to catch up so far} every 2 s - a phone can lower
+ * its bitrate or frame rate when this TV can't keep up
  * (and {type: "error", why} when this TV can't play the phone's format). */
 const STREAM_ICE = [{ urls: "stun:stun.l.google.com:19302" }];
 const STREAM_LEAD = 0.4; /* the aim: this far behind the newest video (0.3 - 0.6 s) */
+const STREAM_JUMP = 2.0; /* further behind than this: jump up */
 let stream = null;
 
 async function streamSignal(m, reply) {
@@ -239,7 +242,13 @@ function streamChannel(s, dc) {
   };
   dc.onclose = () => stream === s && streamStop();
   s.msg.textContent = "Starting…";
-  s.timers.push(setInterval(() => streamSend(s, { type: "stats", buffer: Math.round(streamAhead(s) * 1000) / 1000 }), 2000));
+  s.timers.push(setInterval(() => {
+    const q = s.video.getVideoPlaybackQuality ? s.video.getVideoPlaybackQuality() : null;
+    streamSend(s, {
+      type: "stats", buffer: Math.round(streamAhead(s) * 1000) / 1000,
+      dropped: q ? q.droppedVideoFrames : 0, total: q ? q.totalVideoFrames : 0, seeks: s.n.seeks,
+    });
+  }, 2000));
 }
 
 function streamSend(s, o) {
@@ -402,16 +411,18 @@ function streamTick(s) {
   }
   if (v.paused && !s.tap.hidden) return; /* (waiting for "Tap to start": it jumps up after) */
   const ahead = end - v.currentTime;
-  if (v.currentTime < start - 0.05 || ahead > 1.0) {
-    /* behind (or in a gap): jump up */
+  /* Behind (or in a gap): jump up - but only when well behind. A jump makes the TV decode again from
+   * the last keyframe, which a slow TV can't afford often; and playing faster or slower to keep
+   * close (time-stretching the sound) costs it too, so it always plays at normal speed. */
+  if (v.currentTime < start - 0.05 || ahead > STREAM_JUMP) {
     v.currentTime = Math.max(start, end - STREAM_LEAD);
-    v.playbackRate = 1;
     s.n.seeks++;
-  } else v.playbackRate = ahead > 0.6 ? 1.04 : ahead < 0.2 ? 0.97 : 1; /* gently, so it isn't heard */
+  }
+  if (v.playbackRate !== 1) v.playbackRate = 1;
   if (v.paused) {
     if (s.tap.hidden) streamPlay(s);
   } else if (v.currentTime !== s.lastT) (s.lastT = v.currentTime), (s.lastTAt = now);
-  else if (now - s.lastTAt > 1000 && ahead > 0.3) {
+  else if (now - s.lastTAt > 3000 && ahead > 0.3) {
     /* stuck with video to play: nudge */
     v.currentTime = Math.min(end - 0.1, v.currentTime + 0.1);
     s.lastTAt = now;
