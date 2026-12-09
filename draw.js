@@ -146,25 +146,36 @@
    * a new canvas or two per line piled up fast. */
   const textCache = new Map();
   let probe = null;
+  /* a canvas: a page's, else (in a worker) an OffscreenCanvas */
+  function newCanvas(w, h) {
+    const c = root.document ? root.document.createElement("canvas") : new OffscreenCanvas(1, 1);
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  /* the size of a line's text image (textImage) */
+  function textSize(runs, px) {
+    const o = Math.max(1, px / 28), pad = 2;
+    let tw = runs.w;
+    if (runs.length === 1 && !runs[0].st) {
+      probe = probe || newCanvas(1, 1).getContext("2d");
+      setFont(probe, px, true);
+      tw = probe.measureText(runs[0].text).width;
+    } else if (runs.some((r) => r.st)) tw += px * 0.2; /* italics lean past their width */
+    return { w: Math.max(1, Math.ceil(tw + o + pad * 2)), h: Math.max(1, Math.ceil(px * 1.35 + o + pad * 2)) };
+  }
   function textImage(runs, px, kind, colour) {
     const key = kind + "|" + colour + "|" + px + "|" + runs.key;
     let img = textCache.get(key);
     if (img) return img;
-    const o = Math.max(1, px / 28), pad = 2;
-    let tw = runs.w;
-    if (runs.length === 1 && !runs[0].st) {
-      probe = probe || document.createElement("canvas").getContext("2d");
-      setFont(probe, px, true);
-      tw = probe.measureText(runs[0].text).width;
-    } else if (runs.some((r) => r.st)) tw += px * 0.2; /* italics lean past their width */
-    const w = Math.ceil(tw + o + pad * 2), h = Math.ceil(px * 1.35 + o + pad * 2);
+    const o = Math.max(1, px / 28), pad = 2, size = textSize(runs, px);
     if (textCache.size > 24) {
       const oldest = textCache.keys().next().value;
       img = textCache.get(oldest);
       textCache.delete(oldest);
-    } else img = document.createElement("canvas");
-    img.width = Math.max(1, w); /* resizing also clears it */
-    img.height = Math.max(1, h);
+    } else img = newCanvas(1, 1);
+    img.width = size.w; /* resizing also clears it */
+    img.height = size.h;
     const g = img.getContext("2d");
     g.textBaseline = "top";
     /* the shadows first, then the text, so a run's shadow never lies over its neighbour */
@@ -234,23 +245,17 @@
   }
 
   /* a dark groove with a glossy blue fill; the line's version has a marker at its end */
-  function leadBar(ctx, x, y, w, h, fill, colour, thin) {
-    rr(ctx, x, y, w, h, h / 2);
-    ctx.fillStyle = vgrad(ctx, y, h, "#08090a", "#26282c");
-    ctx.fill();
-    ctx.strokeStyle = "rgba(0,0,0,0.9)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    if (fill > 0) {
-      rr(ctx, x, y, Math.max(h, w * fill), h, h / 2);
-      const g = ctx.createLinearGradient(0, y, 0, y + h);
-      g.addColorStop(0, "#a9d0ff");
-      g.addColorStop(0.48, "#4f8fe8");
-      g.addColorStop(0.52, "#2f6ad3");
-      g.addColorStop(1, "#2457b8");
-      ctx.fillStyle = g;
+  function leadBar(ctx, x, y, w, h, fill, colour, thin, part) {
+    /* part (sprites): 1 = the groove (and marker) only, 2 = the fill (and marker) only */
+    if (part !== 2) {
+      rr(ctx, x, y, w, h, h / 2);
+      ctx.fillStyle = vgrad(ctx, y, h, "#08090a", "#26282c");
       ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.9)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
+    if (fill > 0 && part !== 1) barFill(ctx, x, y, Math.max(h, w * fill), h);
     if (!thin) {
       const mw = h * 0.9, mh = h * 2.6;
       rr(ctx, x + w - mw / 2, y + h / 2 - mh / 2, mw, mh, mw * 0.3);
@@ -259,12 +264,21 @@
     }
   }
 
+  function barFill(ctx, x, y, w, h) {
+    rr(ctx, x, y, w, h, h / 2);
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, "#a9d0ff");
+    g.addColorStop(0.48, "#4f8fe8");
+    g.addColorStop(0.52, "#2f6ad3");
+    g.addColorStop(1, "#2457b8");
+    ctx.fillStyle = g;
+    ctx.fill();
+  }
+
   /* The word map along the bottom: the whole song, every sung word a lighter block, the elapsed
    * part in blue, a playhead. Times are on the video's clock. */
   function mapLayer(s, offset, dur, w, h, sung) {
-    const c = document.createElement("canvas");
-    c.width = Math.max(1, Math.ceil(w));
-    c.height = Math.max(1, Math.ceil(h));
+    const c = newCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h)));
     const g = c.getContext("2d");
     rr(g, 0.5, 0.5, w - 1, h - 1, h / 2);
     if (sung) {
@@ -319,28 +333,9 @@
   function drawLane(ctx, s, tr, t, x, y, w, h, colours) {
     const li = shownLine(s, tr, t);
     if (li < 0) return;
-    const l = tr.lines[li], alpha0 = ctx.globalAlpha, a = alpha0 * fadeOf(s, tr, li, t);
-    /* the lane spans the sung notes' pitches only: freestyle and rap pitches mean nothing (they
-     * would squash the lane), so those notes run along the middle; no sung notes = all in the middle */
-    let pmin = Infinity, pmax = -Infinity;
-    for (let i = l.first; i < l.first + l.count; i++) {
-      if (!pitched(tr.notes[i])) continue;
-      pmin = Math.min(pmin, tr.notes[i].pitch);
-      pmax = Math.max(pmax, tr.notes[i].pitch);
-    }
-    if (pmin > pmax) pmin = pmax = 0;
-    let span = pmax - pmin;
-    if (span < 12) {
-      pmin -= Math.floor((12 - span) / 2);
-      span = 12;
-    }
-    const barH = h / 9, pad = w * 0.04, iw = w - 2 * pad;
-    const b0 = l.start, b1 = Math.max(l.end, l.start + 1), b = C.timeBeat(s, t);
-    for (let i = l.first; i < l.first + l.count; i++) {
-      const n = tr.notes[i];
-      const nx = x + pad + ((n.start - b0) / (b1 - b0)) * iw, nw = (n.len / (b1 - b0)) * iw;
-      const ny = pitched(n) ? y + h - barH - ((n.pitch - pmin) / span) * (h - barH * 1.4) - barH * 0.2 : y + (h - barH) / 2;
-      const golden = n.type === "golden" || n.type === "rapgolden";
+    const alpha0 = ctx.globalAlpha, a = alpha0 * fadeOf(s, tr, li, t);
+    const { barH, pad, iw, b0, b1, notes } = laneGeom(s, tr, li, x, y, w, h), b = C.timeBeat(s, t);
+    for (const { n, nx, nw, ny, golden } of notes) {
       ctx.globalAlpha = a * (n.type === "freestyle" ? 0.45 : 1);
       capsule(ctx, nx, ny, nw, barH, golden ? GOLD[0] : "rgba(250,251,253,0.92)", golden ? GOLD[1] : "rgba(186,192,204,0.92)");
       if (b > n.start) {
@@ -362,6 +357,33 @@
       ctx.fillRect(px - 1, y + 6, 2, h - 12);
     }
     ctx.globalAlpha = alpha0;
+  }
+  /* where line li's notes go in a lane at x, y, w, h */
+  function laneGeom(s, tr, li, x, y, w, h) {
+    const l = tr.lines[li];
+    /* the lane spans the sung notes' pitches only: freestyle and rap pitches mean nothing (they
+     * would squash the lane), so those notes run along the middle; no sung notes = all in the middle */
+    let pmin = Infinity, pmax = -Infinity;
+    for (let i = l.first; i < l.first + l.count; i++) {
+      if (!pitched(tr.notes[i])) continue;
+      pmin = Math.min(pmin, tr.notes[i].pitch);
+      pmax = Math.max(pmax, tr.notes[i].pitch);
+    }
+    if (pmin > pmax) pmin = pmax = 0;
+    let span = pmax - pmin;
+    if (span < 12) {
+      pmin -= Math.floor((12 - span) / 2);
+      span = 12;
+    }
+    const barH = h / 9, pad = w * 0.04, iw = w - 2 * pad;
+    const b0 = l.start, b1 = Math.max(l.end, l.start + 1), notes = [];
+    for (let i = l.first; i < l.first + l.count; i++) {
+      const n = tr.notes[i];
+      const nx = x + pad + ((n.start - b0) / (b1 - b0)) * iw, nw = (n.len / (b1 - b0)) * iw;
+      const ny = pitched(n) ? y + h - barH - ((n.pitch - pmin) / span) * (h - barH * 1.4) - barH * 0.2 : y + (h - barH) / 2;
+      notes.push({ n, nx, nw, ny, golden: n.type === "golden" || n.type === "rapgolden" });
+    }
+    return { barH, pad, iw, b0, b1, notes };
   }
   const pitched = (n) => n.type === "normal" || n.type === "golden";
 
@@ -601,5 +623,403 @@
     return f;
   }
 
-  root.MbxDraw = { render, renderPhone, leadIn };
+
+  /* ---------------------------------------------------------------- sprites: a weak TV
+   * A Chromecast is too slow to draw the overlay every frame, so the phone draws it in pieces
+   * (images: "sprites") with this same code, and the TV only places them and moves them with CSS
+   * transforms and opacity (castsprites.js). spritePlan says where each piece goes and how it moves
+   * (keyframes on the song's clock), spriteImage draws one piece. Composed as the plan says, the
+   * pieces give the same picture as render() (to within anti-aliasing).
+   * Keyframes are [[t, value], ...] in song seconds, linear between keys, two keys at one time = a
+   * jump, the first/last value held before/after; all clipped to the plan's span [t0, t0 + dur]. */
+  const HIDE = -10000; /* a cursor's x while it isn't drawn */
+  let mprobe = null;
+  const mctx = () => mprobe || (mprobe = newCanvas(1, 1).getContext("2d"));
+  function box(x0, y0, x1, y1) {
+    const x = Math.floor(x0), y = Math.floor(y0);
+    return { x, y, w: Math.max(1, Math.ceil(x1) - x), h: Math.max(1, Math.ceil(y1) - y) };
+  }
+  /* render()'s layout */
+  function spriteLayout(s, o) {
+    const W = o.W, H = o.H, u = o.u, lift = o.lift || 0, hasMap = !!o.map && o.dur > 0;
+    const mapH = 16 * u, mapPad = 12 * u, mapY = H - lift - mapPad - mapH;
+    const bottom = hasMap ? mapY - mapPad : H - lift, duet = s.tracks.length === 2;
+    const barH = (duet ? 330 : 220) * u, barY = bottom - barH;
+    const lx = 60 * u, ly = 40 * u, lw = W - 120 * u, lh = Math.min(280 * u, barY - ly - 24 * u);
+    return { W, H, u, hasMap, mapH, mapPad, mapY, duet, barH, barY, lx, ly, lw, lh,
+      notesOn: !!o.notes && lh >= 120 * u, big: 64 * u, small: 42 * u, maxw: W - 100 * u };
+  }
+  /* line li's text as part k's current line, or (next) as the next line under line li - 1 */
+  function textSprite(s, L, k, li, next) {
+    const px0 = L.duet ? L.big * 0.85 : L.big;
+    const y0 = L.duet ? L.barY + 24 * L.u + k * 156 * L.u : L.barY + 32 * L.u;
+    const m = measure(mctx(), s.tracks[k], li, next ? (L.duet ? L.small * 0.8 : L.small) : px0, L.maxw);
+    const x = Math.round(L.W / 2 - m.w / 2), y = Math.round(next ? y0 + px0 * 1.35 : y0), sz = textSize(m.runs, m.px);
+    return { m, px: m.px, x, y, rect: { x: x - 2, y: y - 2, w: sz.w, h: sz.h } };
+  }
+  /* the current line's lead-in bar and its word cues (bars under words after a pause) */
+  function lineBars(s, k, li, sp) {
+    const tr = s.tracks[k], l = tr.lines[li], px = sp.px, bt = (b) => C.beatTime(s, b), out = { lead: null, cues: [] };
+    const prevEnd = li > 0 ? bt(tr.lines[li - 1].end) : -Infinity, start = bt(l.start);
+    const win = Math.min(LEAD_MAX_S, start - prevEnd);
+    if (win >= LEAD_MIN_S)
+      out.lead = { x: sp.x - px * 0.35 - px * 2.6, y: sp.y + px * 0.38, w: px * 2.6, h: px * 0.34, t0: start - win, t1: start, thin: false };
+    let nx = sp.x;
+    for (let i = l.first; i < l.first + l.count; i++) {
+      const n = tr.notes[i], nw = sp.m.notes[i - l.first];
+      if (i > l.first && n.text.trim()) {
+        const prev = tr.notes[i - 1], st = bt(n.start), w = Math.min(LEAD_MAX_S, st - bt(prev.start + prev.len));
+        if (w >= WORD_MIN_S)
+          out.cues.push({ c: out.cues.length, x: nx, y: sp.y + px * 1.12, w: Math.max(nw - px * 0.25, px * 0.8), h: px * 0.16, t0: st - w, t1: st, thin: true });
+      }
+      nx += nw;
+    }
+    return out;
+  }
+  function barRect(b) {
+    if (b.thin) return box(b.x - 1, b.y - 1, b.x + b.w + 1, b.y + b.h + 1);
+    const mw = b.h * 0.9, mh = b.h * 2.6;
+    return box(b.x - 1, Math.min(b.y, b.y + b.h / 2 - mh / 2) - 1, b.x + b.w + mw / 2 + 1, Math.max(b.y + b.h, b.y + b.h / 2 + mh / 2) + 1);
+  }
+  const ms = (t) => Math.round(t * 1000) / 1000;
+  const capWidth = (q) => Math.ceil(q.h / 2) + 2;
+  function laneRect(L, k) {
+    const h = L.duet ? L.lh / 2 : L.lh, y = L.ly + (L.duet ? (k * L.lh) / 2 : 0);
+    return { x: L.lx, y, w: L.lw, h, r: box(L.lx, y, L.lx + L.lw, y + h) };
+  }
+  function laneCbox(lane) {
+    const top = lane.y + 6 - lane.r.y, y = Math.floor(top);
+    return { x: -3, y, w: 6, h: Math.ceil(top + lane.h - 12) - y };
+  }
+  /* keyframes: to = a key (time never goes back), step = jump at t */
+  function Keys() {
+    const k = [];
+    k.to = (t, v) => {
+      if (k.length && t < k[k.length - 1][0]) t = k[k.length - 1][0];
+      k.push([t, v]);
+    };
+    k.step = (t, v) => {
+      if (k.length) k.to(t, k[k.length - 1][1]);
+      k.to(t, v);
+    };
+    return k;
+  }
+  /* keyframes cut to [a, b] (the values there kept), rounded: ms, 1/100 px */
+  /* keyframes k's value at t: just after t (right) or just before */
+  function keyAt(k, t, right) {
+    let i = -1;
+    for (let j = 0; j < k.length; j++) if (k[j][0] < t || (right && k[j][0] === t)) i = j;
+    if (i < 0) return k[0][1];
+    if (i === k.length - 1) return k[i][1];
+    const [t0, v0] = k[i], [t1, v1] = k[i + 1];
+    return t1 > t0 ? v0 + ((v1 - v0) * (t - t0)) / (t1 - t0) : v1;
+  }
+  function clipKeys(k, a, b, digits) {
+    if (!k.length) return [];
+    const out = [[a, keyAt(k, a, true)]], f = Math.pow(10, digits == null ? 2 : digits);
+    for (const [t, v] of k) if (t > a && t < b) out.push([t, v]);
+    out.push([b, keyAt(k, b, false)]);
+    /* rounded, without repeats and the middle of three equal values */
+    const r = [];
+    for (const [t, v] of out) {
+      const x = [Math.round(t * 1000) / 1000, Math.round(v * f) / f], p = r[r.length - 1], q = r[r.length - 2];
+      if (p && p[0] === x[0] && p[1] === x[1]) continue;
+      if (p && q && q[1] === p[1] && p[1] === x[1]) r.pop();
+      r.push(x);
+    }
+    return r;
+  }
+  /* the product of two opacities' keyframes, on [a, b] */
+  function mulKeys(p, q, a, b) {
+    const ts = [...new Set(p.concat(q).map((x) => x[0]).filter((t) => t > a && t < b))].sort((x, y) => x - y);
+    const k = [[a, keyAt(p, a, true) * keyAt(q, a, true)]];
+    for (const t of ts) {
+      const l = keyAt(p, t, false) * keyAt(q, t, false), r = keyAt(p, t, true) * keyAt(q, t, true);
+      k.push([t, l]);
+      if (r !== l) k.push([t, r]);
+    }
+    k.push([b, keyAt(p, b, false) * keyAt(q, b, false)]);
+    return k;
+  }
+  /* render()'s whole-overlay fade: st.alpha eases 12% of the way per frame (at 30 frames/s) to 1
+   * while near singing (iv: those times), else to 0, and snaps within 0.005 */
+  function overlayKeys(iv, t0, t1) {
+    iv.sort((a, b) => a[0] - b[0]);
+    const m = [];
+    for (const [a, b] of iv) {
+      if (m.length && a <= m[m.length - 1][1]) m[m.length - 1][1] = Math.max(m[m.length - 1][1], b);
+      else m.push([a, b]);
+    }
+    const k = Keys(), ev = [];
+    for (const [a, b] of m) ev.push([a, 1], [b, 0]);
+    let al = 0, t = t0, g = 0;
+    k.to(t0, 0);
+    /* (render eases once more as it draws: d s after the change, 30 d + 1 steps on average) */
+    const run = (until) => {
+      if (al !== g) {
+        const snap = (Math.log(0.005 / Math.abs(al - g)) / Math.log(0.88) - 1) / 30;
+        for (const d of [0, 0.08, 0.16, 0.25, 0.35, 0.47, 0.6, 0.75, 0.92, 1.1, 1.25])
+          if (d < snap && t + d < until) k.to(t + d, g + (al - g) * Math.pow(0.88, 30 * d + 1));
+        if (t + snap <= until) {
+          k.to(t + Math.max(0, snap), g);
+          al = g;
+        } else {
+          al = g + (al - g) * Math.pow(0.88, 30 * (until - t) + 1);
+          k.to(until, al);
+        }
+      }
+      t = until;
+      k.to(t, al);
+    };
+    for (const [te, gt] of ev) {
+      if (te > t) run(Math.min(te, t1));
+      g = gt;
+    }
+    if (t < t1) run(t1);
+    return k;
+  }
+
+  /* The plan: o = {W, H, u, lift, notes, map, dur (video length, 0 = unknown), offset (video time -
+   * song time)} as for render(). Plain JSON. */
+  function spritePlan(s, o) {
+    const L = spriteLayout(s, o), bt = (b) => C.beatTime(s, b), offset = o.offset || 0, t0 = -offset;
+    let lastEnd = 0;
+    for (const tr of s.tracks) if (tr.lines.length) lastEnd = Math.max(lastEnd, bt(tr.lines[tr.lines.length - 1].end));
+    const dur = o.dur > 0 ? o.dur : Math.max(1, lastEnd + TAIL_S + 5 - t0), t1 = t0 + dur;
+    const clip = (k) => clipKeys(k, t0, t1);
+    const plan = {
+      v: 1, W: L.W, H: L.H, t0, dur,
+      o: { u: L.u, lift: o.lift || 0, notes: !!o.notes, map: !!o.map, dur: o.dur > 0 ? o.dur : 0, offset },
+      overlay: null, static: box(0, L.notesOn ? L.ly : L.barY, L.W, L.barY + L.barH), tracks: [], map: null,
+    };
+    const near = [];
+    s.tracks.forEach((tr, k) => {
+      const lines = [], lane = L.notesOn ? laneRect(L, k) : null;
+      let prevB = -Infinity;
+      tr.lines.forEach((l, li) => {
+        const last = li === tr.lines.length - 1;
+        const s0 = prevB, s1 = last ? bt(l.end) + TAIL_S : bt(Math.min(l.end, tr.lines[li + 1].start));
+        prevB = Math.max(prevB, s1);
+        if (!(s1 > s0)) return;
+        near.push([Math.max(s0, bt(l.start) - 6), s1]);
+        const a = Math.max(s0, t0), b = Math.min(s1, t1);
+        if (!(b > a)) return;
+        const fade = Keys();
+        fade.to(a, 0);
+        fade.to(a, 1);
+        if (last) fade.to(bt(l.end), 1);
+        else fade.to(s1, 1);
+        fade.to(s1, 0);
+        /* the line: its sung copy revealed up to where the singing has got (drawLine) */
+        const sp = textSprite(s, L, k, li, false), st = Keys();
+        let cum = 0;
+        for (let i = l.first; i < l.first + l.count; i++) {
+          const n = tr.notes[i], nw = sp.m.notes[i - l.first];
+          if (i === l.first) st.to(bt(n.start), 0);
+          st.step(bt(n.start), cum ? cum + 2.5 : 0);
+          st.to(bt(n.start + n.len), cum + nw + 2.5);
+          cum += nw;
+        }
+        const line = {
+          li, show: [ms(a), ms(b)], fade: clip(fade), alpha: null, cur: Object.assign({}, sp.rect, { stops: clip(st) }),
+          next: li + 1 < tr.lines.length ? textSprite(s, L, k, li + 1, true).rect : null, lane: null, lead: null, cues: [],
+        };
+        /* lead-in bar and word cues: the groove, and the fill revealed over the wait */
+        const bars = lineBars(s, k, li, sp);
+        /* the fill's front end E grows from x + h to x + w: the fill is revealed up to just
+         * before E and its round end (a "cursor": capImage) moves with E; the lead-in's fill
+         * goes under its marker, so there the whole fill is shown and the round end hidden */
+        const bar = (q) => {
+          const r = barRect(q), sh = [ms(Math.max(q.t0, a)), ms(Math.min(q.t1, b))], cw = capWidth(q);
+          if (!(sh[1] > sh[0])) return null;
+          const end = q.thin ? q.x + q.w : q.x + q.w - q.h * 0.45, at = (x) => q.t0 + ((q.t1 - q.t0) * (x - q.x)) / q.w;
+          const cu = Keys(), ks = Keys();
+          for (const [t, e] of [[q.t0, q.x + q.h], [at(q.x + q.h), q.x + q.h], [at(end), end]]) {
+            cu.to(t, e - r.x);
+            ks.to(t, e - r.x - cw + 2);
+          }
+          if (!q.thin) {
+            cu.step(at(end), HIDE);
+            ks.step(at(end), r.w);
+          }
+          return Object.assign(r, { show: sh, stops: clip(ks), cursor: clip(cu), cbox: { x: 1 - cw, y: 0, w: cw, h: r.h } });
+        };
+        if (bars.lead) line.lead = bar(bars.lead);
+        for (const q of bars.cues) {
+          const c = bar(q);
+          if (c) line.cues.push(Object.assign({ c: q.c }, c));
+        }
+        /* the note lane: the lit notes revealed as they're sung, a cursor */
+        if (lane) {
+          const g = laneGeom(s, tr, li, lane.x, lane.y, lane.w, lane.h), rx = lane.r.x, ks = Keys(), cu = Keys();
+          g.notes.forEach((q, j) => {
+            const nxt = g.notes[j + 1], te = bt(q.n.start + q.n.len);
+            ks.step(bt(q.n.start), q.nx - rx);
+            ks.to(te, q.nx + q.nw - rx);
+            let full = q.nx + Math.max(q.nw, g.barH) + 1;
+            if (nxt) full = Math.max(q.nx + q.nw, Math.min(full, nxt.nx));
+            ks.step(te, full - rx);
+          });
+          const pos = (b) => lane.x + g.pad + ((b - g.b0) / (g.b1 - g.b0)) * g.iw - rx;
+          const ca = bt(g.b0 - 0.5), cb = bt(g.b1 + 0.5);
+          cu.to(ca, HIDE);
+          cu.to(ca, pos(g.b0 - 0.5));
+          cu.to(cb, pos(g.b1 + 0.5));
+          cu.to(cb, HIDE);
+          line.lane = Object.assign({}, lane.r, { stops: clip(ks), cursor: clip(cu), cbox: laneCbox(lane) });
+        }
+        lines.push(line);
+      });
+      plan.tracks.push({ lines });
+    });
+    plan.overlay = clipKeys(overlayKeys(near, t0, t1), t0, t1, 3);
+    /* each line's opacity: the overlay's times its own fade (render() fades each thing it draws,
+     * not the group: an opacity on each element, not on a container, matches it) */
+    for (const tr of plan.tracks) for (const l of tr.lines) l.alpha = clipKeys(mulKeys(plan.overlay, l.fade, t0, t1), t0, t1, 3);
+    if (L.hasMap) {
+      const r = box(0, L.mapY - L.mapPad, L.W, L.mapY + L.mapH + L.mapPad), mx = 24 * L.u - r.x, mw = L.W - 48 * L.u;
+      const head = clip([[t0, mx], [t0 + o.dur, mx + mw]]), top = L.mapY - L.mapH * 0.25 - r.y;
+      plan.map = Object.assign(r, { stops: head, cursor: head, cbox: { x: -1, y: Math.floor(top), w: 2, h: Math.ceil(top + L.mapH * 1.5) - Math.floor(top) } });
+    }
+    return plan;
+  }
+
+  function planLine(plan, ref) {
+    const tr = plan.tracks[ref.track];
+    return (tr && tr.lines.find((l) => l.li === ref.line)) || null;
+  }
+  /* where a sprite goes ({x, y, w, h}: its image's size); cursors: {x, y} relative to the cursor */
+  function spriteRect(plan, ref) {
+    const l = ref.track != null ? planLine(plan, ref) : null;
+    switch (ref.kind) {
+      case "static": return plan.static;
+      case "map": return plan.map;
+      case "cur": case "next": case "lane": case "lead": return l && l[ref.kind];
+      case "cue": return (l && l.cues.find((c) => c.c === ref.cue)) || null;
+      case "cursor":
+        if (ref.of === "map") return plan.map && plan.map.cbox;
+        if (ref.of === "lead" || ref.of === "cue") {
+          const b = spriteRect(plan, { kind: ref.of, track: ref.track, line: ref.line, cue: ref.cue });
+          return b && b.cbox;
+        }
+        for (const x of (plan.tracks[ref.track || 0] || { lines: [] }).lines) if (x.lane) return x.lane.cbox;
+    }
+    return null;
+  }
+
+  /* Draws sprite ref into ctx, a transparent canvas of the sprite's size (spriteRect). */
+  function spriteImage(ctx, s, plan, ref) {
+    const o = Object.assign({ W: plan.W, H: plan.H }, plan.o), L = spriteLayout(s, o);
+    ctx.save();
+    ctx.globalAlpha = 1;
+    switch (ref.kind) {
+      case "static": {
+        ctx.translate(-plan.static.x, -plan.static.y);
+        glass(ctx, 0, L.barY, L.W, L.barH, 0);
+        if (L.notesOn) {
+          ctx.globalAlpha = 0.7;
+          glass(ctx, L.lx, L.ly, L.lw, L.lh, 18 * L.u);
+          ctx.globalAlpha = 1;
+          if (L.duet) {
+            ctx.fillStyle = "rgba(255,255,255,0.15)";
+            ctx.fillRect(L.lx + 20 * L.u, L.ly + L.lh / 2, L.lw - 40 * L.u, 1);
+          }
+        }
+        break;
+      }
+      case "cur": case "next": {
+        const next = ref.kind === "next", sung = !next && !!ref.sung;
+        const sp = textSprite(s, L, ref.track, next ? ref.line + 1 : ref.line, next);
+        ctx.drawImage(textImage(sp.m.runs, sp.px, sung ? "sung" : "base", next ? "rgba(205,208,214,0.85)" : sung ? SUNG[ref.track] : "#fff"), 0, 0);
+        break;
+      }
+      case "lead": case "cue": {
+        const bars = lineBars(s, ref.track, ref.line, textSprite(s, L, ref.track, ref.line, false));
+        const b = ref.kind === "lead" ? bars.lead : bars.cues[ref.cue];
+        if (!b) break;
+        const r = barRect(b);
+        ctx.translate(-r.x, -r.y);
+        leadBar(ctx, b.x, b.y, b.w, b.h, 1, SUNG[ref.track], b.thin, ref.sung ? 2 : 1);
+        break;
+      }
+      case "lane": {
+        const lane = laneRect(L, ref.track), g = laneGeom(s, s.tracks[ref.track], ref.line, lane.x, lane.y, lane.w, lane.h);
+        const cols = L.duet && ref.track ? PINK : BLUE;
+        ctx.translate(-lane.r.x, -lane.r.y);
+        for (const { n, nx, nw, ny, golden } of g.notes) {
+          ctx.globalAlpha = n.type === "freestyle" ? 0.45 : 1;
+          if (ref.sung) capsule(ctx, nx, ny, nw, g.barH, golden ? "#fff4be" : cols[0], golden ? "#f0be3c" : cols[1]);
+          else capsule(ctx, nx, ny, nw, g.barH, golden ? GOLD[0] : "rgba(250,251,253,0.92)", golden ? GOLD[1] : "rgba(186,192,204,0.92)");
+        }
+        break;
+      }
+      case "map": {
+        const m = plan.map, w = L.W - 48 * L.u;
+        if (!m) break;
+        ctx.translate(-m.x, -m.y);
+        if (!ref.sung) glass(ctx, 0, L.mapY - L.mapPad, L.W, L.mapH + 2 * L.mapPad, 0);
+        ctx.drawImage(mapLayer(s, o.offset, o.dur, w, L.mapH, !!ref.sung), 24 * L.u, L.mapY);
+        break;
+      }
+      case "cursor": {
+        if (ref.of === "lead" || ref.of === "cue") {
+          /* the fill's round end, its front at the image's right (less 1 px) */
+          const bars = lineBars(s, ref.track, ref.line, textSprite(s, L, ref.track, ref.line, false));
+          const b = ref.of === "lead" ? bars.lead : bars.cues[ref.cue];
+          if (b) barFill(ctx, capWidth(b) - 1 - b.w, b.y - barRect(b).y, b.w, b.h);
+        } else if (ref.of === "map") {
+          if (!plan.map) break;
+          ctx.fillStyle = "rgba(255,255,255,0.9)";
+          ctx.fillRect(0, L.mapY - L.mapH * 0.25 - plan.map.y - plan.map.cbox.y, 2, L.mapH * 1.5);
+        } else {
+          const lane = laneRect(L, ref.track || 0), cb = laneCbox(lane), fy = lane.y + 6 - lane.r.y - cb.y;
+          ctx.fillStyle = "rgba(255,255,255,0.16)";
+          ctx.fillRect(0, fy, 6, lane.h - 12);
+          ctx.fillStyle = "rgba(255,255,255,0.8)";
+          ctx.fillRect(2, fy, 2, lane.h - 12);
+        }
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  /* a sprite's name, and back: "static", "cur:<track>:<line>:<0|1>", "next:<track>:<line>" (line
+   * li+1's text, shown under line li), "lane:<track>:<line>:<0|1>", "lead:<track>:<line>:<0|1>",
+   * "cue:<track>:<line>:<cue>:<0|1>", "map:<0|1>", "cursor:lane:<track>", "cursor:map", "cursor:lead:<track>:<line>",
+   * "cursor:cue:<track>:<line>:<cue>" (1 = sung/fill) */
+  function spriteKey(r) {
+    const sg = r.sung ? 1 : 0;
+    switch (r.kind) {
+      case "static": return "static";
+      case "cur": case "lane": case "lead": return r.kind + ":" + r.track + ":" + r.line + ":" + sg;
+      case "next": return "next:" + r.track + ":" + r.line;
+      case "cue": return "cue:" + r.track + ":" + r.line + ":" + r.cue + ":" + sg;
+      case "map": return "map:" + sg;
+      case "cursor":
+        if (r.of === "lead") return "cursor:lead:" + r.track + ":" + r.line;
+        if (r.of === "cue") return "cursor:cue:" + r.track + ":" + r.line + ":" + r.cue;
+        if (r.of === "lane") return "cursor:lane:" + (r.track || 0);
+        return "cursor:" + r.of;
+    }
+    return "";
+  }
+  function spriteRef(key) {
+    const p = String(key).split(":"), kind = p[0], n = (i) => +p[i];
+    switch (kind) {
+      case "static": return { kind };
+      case "cur": case "lane": case "lead": return { kind, track: n(1), line: n(2), sung: p[3] === "1" };
+      case "next": return { kind, track: n(1), line: n(2) };
+      case "cue": return { kind, track: n(1), line: n(2), cue: n(3), sung: p[4] === "1" };
+      case "map": return { kind, sung: p[1] === "1" };
+      case "cursor":
+        if (p[1] === "lead") return { kind, of: p[1], track: n(2), line: n(3) };
+        if (p[1] === "cue") return { kind, of: p[1], track: n(2), line: n(3), cue: n(4) };
+        if (p[1] === "lane") return { kind, of: p[1], track: n(2) };
+        return { kind, of: p[1] };
+    }
+    return null;
+  }
+
+  root.MbxDraw = { render, renderPhone, leadIn, spritePlan, spriteImage, spriteKey, spriteRef, spriteRect };
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -443,19 +443,34 @@ function streamTick(s) {
  * video's Range requests; castmedia.js asks this page for the bytes). The phone stays in charge:
  * it sends its player's position and this video follows it.
  * Channel "media": text = JSON, binary = file bytes.
- *   TV -> phone {type: "hello", v: 1} (on open), {type: "range", req, file, start, end} (end inclusive,
- *     <= 256 KiB), {type: "cancel", req}, {type: "stats", file, t, buffered, dropped, total, playing}
- *     every 2 s, {type: "error", file, why} (the phone falls back to the picture stream), {type: "ended", file}
+ *   TV -> phone {type: "hello", v: 2, sprites: 1} (on open; v: 1 / no sprites = a TV without
+ *     castsprites.js), {type: "range", req, file, start, end} (end inclusive, <= 256 KiB), {type: "cancel", req},
+ *     {type: "stats", file, t, buffered, dropped, total, playing, overlay: "sprites"|"canvas", level} every 2 s,
+ *     {type: "error", file, why} (the phone falls back to the picture stream), {type: "ended", file},
+ *     {type: "want", file, keys} (sprites this TV needs soon, most urgent first)
  *   phone -> TV {type: "load", file, size, mime, hasVideo, title, artist, cover, chart, offset, nudge,
  *     cuts, fileDur}, {type: "clock", file, pos, playing}, {type: "nudge", nudge}, {type: "volume", v},
- *     {type: "qr", src}, {type: "stop"}, {type: "range-error", req, why}
- *   binary phone -> TV: [u8 6][u32 BE req][u32 BE offset within the request][<= 16 KB] */
+ *     {type: "qr", src}, {type: "stop"}, {type: "range-error", req, why},
+ *     {type: "plan", file, plan} (MbxDraw.spritePlan: the lyrics as sprites), {type: "img", file, key, id, mime}
+ *     (a sprite image follows in kind-7 parts)
+ *   binary phone -> TV: [u8 6][u32 BE req][u32 BE offset within the request][<= 16 KB] (file bytes),
+ *     [u8 7][u32 BE img id][u16 BE part][u16 BE count][<= 16 KB] (a sprite image)
+ * Lyrics: with a plan, castsprites.js places the phone's pre-rendered sprites and animates them on the
+ * compositor (no per-frame work here); whenever what's on screen isn't there yet (or with no plan: an
+ * older phone) a canvas draws them with draw.js, adapting its frame rate / detail to a slow TV. */
 const MEDIA_RANGE = 256 * 1024; /* bytes per range request */
 const MEDIA_INFLIGHT = 2; /* range requests at once (per read) */
 const MEDIA_SEEK = 0.75; /* off the phone by more than this: jump */
 const MEDIA_FPS = 30;
 const MEDIA_W = 1280, MEDIA_H = 720;
+/* the canvas fallback's levels: frames a second, and from L2 the lyrics bar only (no notes lane, no word map) */
+const MEDIA_LEVELS = [{ fps: 30, full: true }, { fps: 20, full: true }, { fps: 15, full: false }, { fps: 10, full: false }];
+const MEDIA_WANT_AGAIN = 2000; /* ms: a sprite asked for and not here asked for again */
 let mediaReq = 0;
+
+function mediaSpritesOk() {
+  return typeof MbxCastSprites !== "undefined" && typeof Element !== "undefined" && typeof Element.prototype.animate === "function";
+}
 
 function mediaBridge() {
   return typeof MbxCastMedia !== "undefined" ? MbxCastMedia : null;
@@ -475,27 +490,46 @@ function mediaChannel(s, dc) {
   s.dc = dc;
   dc.binaryType = "arraybuffer";
   const stage = el("div", "media-stage"), bg = el("canvas", "media-bg"), over = el("canvas", "media-over");
+  /* the glass panels behind the canvas lyrics: drawn once (MbxDraw.render's bg), faded by CSS opacity */
+  const glass = el("canvas", "media-glass");
+  /* the sprites: a MEDIA_W x MEDIA_H box scaled to the stage */
+  const sprites = el("div", "media-sprites");
+  sprites.style.cssText = `width:${MEDIA_W}px;height:${MEDIA_H}px;transform-origin:0 0;opacity:0;pointer-events:none`;
   const qr = el("div", "media-qr"), qrImg = el("img");
-  bg.width = over.width = MEDIA_W;
-  bg.height = over.height = MEDIA_H;
+  bg.width = over.width = glass.width = MEDIA_W;
+  bg.height = over.height = glass.height = MEDIA_H;
   bg.hidden = true;
+  glass.style.opacity = "0";
   qr.hidden = true;
   qrImg.alt = "";
   qr.append(qrImg, el("b", "", "Pick songs"));
   const v = s.video;
   v.preload = "auto";
-  stage.append(bg, v, over, qr);
+  stage.append(bg, v, glass, sprites, over, qr);
   s.layer.insertBefore(stage, s.msg);
   const m = (s.media = {
-    dc, stage, bg, over, ctx: over.getContext("2d"), qr, qrImg,
+    dc, stage, bg, over, ctx: over.getContext("2d"), glass, glassSt: { key: null }, qr, qrImg,
     file: null, url: null, info: null, song: null, st: { alpha: 0, alphaTarget: 0 },
-    clock: null, lastSeek: 0, dirty: true, drawnT: -1, drawnAt: 0, raf: 0, cover: null,
+    clock: null, lastSeek: 0, dirty: true, drawnT: -1, drawnAt: 0, nextV: 0, raf: 0, frameTimer: 0, cover: null,
     reqs: new Map(), reads: new Set(), failed: false,
+    /* the overlay: "canvas" (draw.js every frame, at an adaptive level) or "sprites" (castsprites.js) */
+    mode: "canvas", region: null,
+    ad: { level: 0, secAt: 0, frames: 0, late: 0, bad: 0, good: 0 },
+    sp: { holder: sprites, inst: null, plan: null, blobs: new Map(), parts: new Map(), asked: new Map(), cutTimer: 0, tick: 0 },
   });
+  mediaRegion(s);
+  const scale = () => {
+    if (stream !== s) return;
+    const k = stage.clientWidth / MEDIA_W;
+    sprites.style.transform = `scale(${k > 0 ? k : 1})`;
+  };
+  scale();
+  window.addEventListener("resize", scale);
+  s.timers.push(setInterval(scale, 5000)); /* (a cheap check, should the stage change without a resize) */
   s.msg.textContent = "Starting…";
   const open = () => {
     if (stream !== s) return;
-    mediaSend(s, { type: "hello", v: 1 });
+    mediaSend(s, mediaSpritesOk() ? { type: "hello", v: 2, sprites: 1 } : { type: "hello", v: 1 });
     const b = mediaBridge();
     if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
     b.ready().then((ok) => {
@@ -517,6 +551,9 @@ function mediaChannel(s, dc) {
   v.addEventListener("loadedmetadata", () => stream === s && (mediaLook(s), mediaFollow(s, true)));
   v.addEventListener("playing", () => stream === s && ((s.msg.textContent = ""), (s.tap.hidden = true)));
   v.addEventListener("seeked", () => (m.dirty = true));
+  /* the sprites' animations follow this video: re-set on every change of its clock */
+  for (const ev of ["playing", "pause", "seeking", "seeked", "waiting", "ratechange", "ended"])
+    v.addEventListener(ev, () => stream === s && s.media === m && mediaSync(s, ev === "seeked" || ev === "seeking"));
   v.addEventListener("error", () => {
     if (stream !== s || !m.url || v.getAttribute("src") !== m.url) return; /* (a src being taken away) */
     const err = v.error;
@@ -530,16 +567,37 @@ function mediaChannel(s, dc) {
       type: "stats", file: m.file, t: Math.round(v.currentTime * 1000) / 1000,
       buffered: Math.round(mediaAhead(v) * 1000) / 1000,
       dropped: q ? q.droppedVideoFrames : 0, total: q ? q.totalVideoFrames : 0, playing: !v.paused,
+      overlay: m.mode, level: m.mode === "sprites" ? 0 : m.ad.level,
     });
   }, 2000));
   s.timers.push(setInterval(() => stream === s && mediaFollow(s, false), 500));
-  const frame = (now) => {
-    if (stream !== s) return;
-    m.raf = requestAnimationFrame(frame);
-    if (now - m.drawnAt < 1000 / MEDIA_FPS - 4) return;
-    mediaDraw(s, now);
+  /* sprites: which overlay to show, what to ask for, and a resync every second */
+  s.timers.push(setInterval(() => {
+    if (stream !== s || s.media !== m || !m.sp.plan) return;
+    mediaOverlay(s);
+    mediaWant(s, false);
+    if (++m.sp.tick % 4 === 0) mediaSync(s, false);
+  }, 250));
+  /* paced on the display's frame grid: frames at nextV, nextV + slot, ... (rAF times; 60 Hz assumed).
+   * Below 30 fps a timer wakes half a display frame before the slot, then rAF - not a rAF every
+   * display frame skipping most (each one is a main-thread frame and a commit even when nothing's
+   * drawn). (A rAF asked for between display frames may get the last one's time: that one counts
+   * too.) At 30 fps: rAF every display frame, every other one drawn (a timer there can't hold the
+   * beat). */
+  m.frame = (now) => {
+    m.raf = 0;
+    if (stream !== s || s.media !== m || m.mode !== "canvas") return;
+    const lv = MEDIA_LEVELS[m.ad.level], slot = 1000 / lv.fps, fi = 1000 / 60, timed = slot > 2.5 * fi;
+    if (now >= m.nextV - (timed ? fi : 0) - 4) {
+      const prev = m.drawnAt, t0 = performance.now();
+      if (mediaDraw(s, now)) mediaAdapt(s, now, prev, performance.now() - t0, slot);
+      m.nextV = m.nextV + slot > now ? m.nextV + slot : now + slot; /* (after a stall: from now) */
+    }
+    const wait = timed ? m.nextV - fi / 2 - performance.now() : 0;
+    if (wait > 1) m.frameTimer = setTimeout(() => ((m.frameTimer = 0), (m.raf = requestAnimationFrame(m.frame))), wait);
+    else m.raf = requestAnimationFrame(m.frame);
   };
-  m.raf = requestAnimationFrame(frame);
+  m.raf = requestAnimationFrame(m.frame);
 }
 
 function mediaSend(s, o) {
@@ -575,6 +633,14 @@ function mediaMessage(s, o) {
     case "nudge":
       if (m.info) m.info.nudge = +o.nudge || 0;
       m.dirty = true;
+      /* (song times shift at once; a phone that sends sprites also sends a new plan for it) */
+      return void mediaSync(s, false);
+    case "plan":
+      return mediaPlan(s, o);
+    case "img":
+      if (o.file !== m.file || !o.key || o.id == null) return;
+      for (const [id, im] of m.sp.parts) if (im.key === String(o.key)) m.sp.parts.delete(id); /* (an unfinished one, sent again) */
+      m.sp.parts.set(+o.id, { key: String(o.key), mime: String(o.mime || "image/png"), file: m.file, parts: [], got: 0 });
       return;
     case "volume":
       v.volume = Math.max(0, Math.min(1, +o.v || 0));
@@ -616,6 +682,16 @@ function mediaLoad(s, o) {
   m.dirty = true;
   m.clock = null;
   m.file = file;
+  /* the old song's sprites out: the canvas draws until this one's plan and sprites are here */
+  const sp = m.sp;
+  if (sp.inst) sp.inst.setPlan(null);
+  sp.plan = null;
+  sp.blobs.clear();
+  sp.parts.clear();
+  sp.asked.clear();
+  clearTimeout(sp.cutTimer);
+  mediaShow(s, "canvas");
+  mediaRegion(s);
   m.failed = false;
   /* the old file out of the <video> first, so its failing reads aren't taken for this song's error */
   m.url = null;
@@ -694,26 +770,224 @@ function mediaBackground(s) {
   }
 }
 
-/* the lyrics over the video, at most MEDIA_FPS a second and only when something changed */
+/* the canvas lyrics over the video, at the level's frame rate and only when something changed;
+ * true when it drew */
 function mediaDraw(s, now) {
-  const m = s.media, v = s.video, g = m.ctx, info = m.info;
+  const m = s.media, v = s.video, g = m.ctx, info = m.info, r = m.region;
   const t = v.currentTime || 0;
   const moving = !!m.song && (t !== m.drawnT || m.st.alpha !== m.st.alphaTarget);
-  if (!m.dirty && !moving) return;
+  if (!m.dirty && !moving) return false;
   m.dirty = false;
   m.drawnT = t;
   m.drawnAt = now;
-  g.clearRect(0, 0, MEDIA_W, MEDIA_H);
-  if (!m.song || !info) return;
-  const vt = mediaVideoTime(info.cuts, t);
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, m.over.width, m.over.height);
+  if (!m.song || !info) {
+    m.glass.style.opacity = "0";
+    return false;
+  }
+  const full = r.full, vt = mediaVideoTime(info.cuts, t);
+  g.setTransform(1, 0, 0, 1, 0, -r.y);
   try {
     MbxDraw.render(g, {
       song: m.song, offset: info.offset - info.nudge, t: vt - info.offset + info.nudge,
       dur: info.fileDur > 0 ? mediaVideoTime(info.cuts, info.fileDur) : 0,
-      W: MEDIA_W, H: MEDIA_H, u: Math.max(MEDIA_H / 1080, 0.4), lift: 0, notes: true, map: true, st: m.st, bg: null,
+      W: MEDIA_W, H: MEDIA_H, u: Math.max(MEDIA_H / 1080, 0.4), lift: 0, notes: full, map: full, st: m.st,
+      bg: { ctx: m.glass.getContext("2d"), state: m.glassSt },
     });
   } catch (e) {
     console.warn("[media] draw", e);
+  }
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  const a = String(Math.round(m.st.alpha * 1000) / 1000);
+  if (m.glass.style.opacity !== a) m.glass.style.opacity = a;
+  return moving;
+}
+
+/* the canvas for the level: the whole screen, or (from L2, lyrics bar only) just the bar's strip, so
+ * there's less to clear, paint and composite every frame */
+function mediaRegion(s) {
+  const m = s.media, full = MEDIA_LEVELS[m.ad.level].full;
+  let y = 0, h = MEDIA_H;
+  if (!full) {
+    /* as MbxDraw.render places the bar with no word map and no lift: along the bottom */
+    const u = Math.max(MEDIA_H / 1080, 0.4), duet = !!(m.song && m.song.tracks && m.song.tracks.length === 2);
+    const barH = (duet ? 330 : 220) * u;
+    y = Math.max(0, Math.floor(MEDIA_H - barH) - 8);
+    h = MEDIA_H - y;
+  }
+  const r = m.region;
+  if (r && r.y === y && r.h === h && r.full === full) return;
+  m.region = { y, h, full };
+  m.over.width = MEDIA_W;
+  m.over.height = h;
+  m.over.style.top = (y / MEDIA_H) * 100 + "%";
+  m.over.style.height = (h / MEDIA_H) * 100 + "%";
+  m.dirty = true;
+}
+
+/* the canvas's frame timing: a frame is late when it came well after its slot (or took most of it to
+ * draw). Down a level after ~3 s with > 25% late frames, up one after ~60 s smooth (seconds that
+ * drew next to nothing - paused, between lines - don't count) */
+function mediaAdapt(s, now, prev, cost, slot) {
+  const ad = s.media.ad, gap = now - prev;
+  if (!prev || gap > 1000) return; /* (the first frame, or after a pause / a hidden page) */
+  ad.frames++;
+  if (gap > slot * 1.45 || cost > slot * 0.75) ad.late++;
+  if (!ad.secAt) ad.secAt = now;
+  if (now - ad.secAt < 1000) return;
+  const fr = ad.frames, late = ad.late;
+  ad.secAt = now;
+  ad.frames = ad.late = 0;
+  if (fr < 5) return;
+  if (late / fr > 0.25) {
+    ad.bad++;
+    ad.good = 0;
+  } else {
+    ad.bad = 0;
+    if (late / fr < 0.1) ad.good++;
+  }
+  let lv = ad.level;
+  if (ad.bad >= 3 && lv < MEDIA_LEVELS.length - 1) lv++;
+  else if (ad.good >= 60 && lv > 0) lv--;
+  if (lv === ad.level) return;
+  console.log("[media] overlay level", ad.level, "->", lv);
+  ad.level = lv;
+  ad.bad = ad.good = 0;
+  mediaRegion(s);
+}
+
+/* ------------------------------------------------------------------ sprites (castsprites.js) */
+/* the song time now: the file's time -> the video's (cuts added back) -> the chart's */
+function mediaSongT(s) {
+  const info = s.media.info;
+  return info ? mediaVideoTime(info.cuts, s.video.currentTime || 0) - info.offset + info.nudge : 0;
+}
+
+/* a plan from the phone: the sprites' layout and timing for this song (a new one after a nudge: the
+ * images are the same, so the ones here are kept) */
+function mediaPlan(s, o) {
+  const m = s.media, sp = m.sp;
+  if (o.file !== m.file || !o.plan || typeof o.plan !== "object" || !mediaSpritesOk()) return;
+  try {
+    if (!sp.inst) sp.inst = MbxCastSprites.create(sp.holder, { W: MEDIA_W, H: MEDIA_H });
+    sp.plan = o.plan;
+    sp.inst.setPlan(o.plan);
+    for (const [key, blob] of sp.blobs) sp.inst.setImage(key, URL.createObjectURL(blob));
+  } catch (e) {
+    console.warn("[media] plan", e);
+    sp.plan = null;
+    return mediaShow(s, "canvas");
+  }
+  mediaSync(s, true);
+  mediaOverlay(s);
+}
+
+/* binary [7][u32 id][u16 part][u16 count][bytes]: a piece of a sprite announced by {type: "img"} */
+function mediaImgPart(s, d, buf) {
+  const m = s.media, sp = m.sp;
+  if (buf.byteLength < 9) return;
+  const id = d.getUint32(1), part = d.getUint16(5), count = d.getUint16(7), im = sp.parts.get(id);
+  if (!im || im.file !== m.file || !count || part >= count) return;
+  if (!im.parts.length) im.parts = new Array(count);
+  if (im.parts.length !== count || im.parts[part]) return;
+  im.parts[part] = buf.slice(9);
+  if (++im.got < count) return;
+  sp.parts.delete(id);
+  const blob = new Blob(im.parts, { type: im.mime });
+  sp.blobs.set(im.key, blob);
+  sp.asked.delete(im.key);
+  if (sp.inst && sp.plan) {
+    sp.inst.setImage(im.key, URL.createObjectURL(blob));
+    /* (decoding is async: the overlay switches over on a later check once it's in) */
+    setTimeout(() => stream === s && s.media === m && sp.plan && mediaOverlay(s), 60);
+  }
+}
+
+/* ask the phone for the sprites needed soon: at once on a new plan / a jump; otherwise what's newly
+ * needed (a new line) and, every MEDIA_WANT_AGAIN, whatever still hasn't come */
+function mediaWant(s, now) {
+  const m = s.media, sp = m.sp;
+  if (!sp.inst || !sp.plan || !m.file) return;
+  let keys;
+  try {
+    keys = sp.inst.wantKeys(mediaSongT(s)) || [];
+  } catch (e) {
+    return console.warn("[media] want", e);
+  }
+  const at = performance.now();
+  if (!now) keys = keys.filter((k) => !(at - (sp.asked.get(k) || -1e9) < MEDIA_WANT_AGAIN));
+  if (!keys.length) return;
+  for (const k of keys) sp.asked.set(k, at);
+  mediaSend(s, { type: "want", file: m.file, keys });
+}
+
+/* the sprites' animations onto this video's clock (castsprites.js re-seeks only when off by > 40 ms);
+ * also when the file reaches a SponsorBlock cut (the song time jumps there) */
+function mediaSync(s, jump) {
+  const m = s.media, sp = m.sp, v = s.video;
+  if (!sp.inst || !sp.plan || !m.info) return;
+  const playing = !v.paused && !v.ended && !v.seeking && v.readyState >= 3;
+  try {
+    sp.inst.sync(mediaSongT(s), playing, v.playbackRate || 1);
+  } catch (e) {
+    console.warn("[media] sync", e);
+  }
+  clearTimeout(sp.cutTimer);
+  sp.cutTimer = 0;
+  if (playing && m.info.cuts.length) {
+    let removed = 0, next = Infinity;
+    const f = v.currentTime;
+    for (const [a, b] of m.info.cuts) {
+      const at = a - removed; /* (where the cut is in the file) */
+      removed += b - a;
+      if (at > f + 0.001) {
+        next = at;
+        break;
+      }
+    }
+    if (next < Infinity)
+      sp.cutTimer = setTimeout(() => stream === s && s.media === m && mediaSync(s, true), ((next - f) / (v.playbackRate || 1)) * 1000 + 20);
+  }
+  if (jump) {
+    mediaWant(s, true);
+    mediaOverlay(s);
+  }
+}
+
+/* sprites when everything on screen now is in, else the canvas for the moment */
+function mediaOverlay(s) {
+  const m = s.media, sp = m.sp;
+  let ok = false;
+  try {
+    ok = !!(sp.inst && sp.plan && sp.inst.ready(mediaSongT(s)));
+  } catch (e) {
+    console.warn("[media] ready", e);
+  }
+  mediaShow(s, ok ? "sprites" : "canvas");
+}
+
+function mediaShow(s, mode) {
+  const m = s.media;
+  if (m.mode === mode) return;
+  m.mode = mode;
+  if (mode === "sprites") {
+    m.sp.holder.style.opacity = "1";
+    /* the canvas off: nothing drawn per frame any more */
+    if (m.raf) cancelAnimationFrame(m.raf);
+    clearTimeout(m.frameTimer);
+    m.raf = m.frameTimer = 0;
+    m.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    m.ctx.clearRect(0, 0, m.over.width, m.over.height);
+    m.over.style.visibility = "hidden";
+    m.glass.style.visibility = "hidden";
+  } else {
+    m.sp.holder.style.opacity = "0"; /* (not visibility: the sprites set their own) */
+    m.over.style.visibility = "";
+    m.glass.style.visibility = "";
+    m.dirty = true;
+    m.drawnAt = m.nextV = 0;
+    if (!m.raf && !m.frameTimer && m.frame) m.raf = requestAnimationFrame(m.frame);
   }
 }
 
@@ -839,6 +1113,7 @@ function mediaBytes(s, buf) {
   const m = s.media;
   if (!(buf instanceof ArrayBuffer) || buf.byteLength < 9) return;
   const d = new DataView(buf);
+  if (d.getUint8(0) === 7) return mediaImgPart(s, d, buf);
   if (d.getUint8(0) !== 6) return;
   const r = m.reqs.get(d.getUint32(1));
   if (!r) return; /* (cancelled) */
@@ -851,6 +1126,15 @@ function mediaStop(s) {
   if (!m) return;
   s.media = null;
   cancelAnimationFrame(m.raf);
+  clearTimeout(m.frameTimer);
+  m.raf = m.frameTimer = 0;
+  clearTimeout(m.sp.cutTimer);
+  try {
+    m.sp.inst?.destroy();
+  } catch {}
+  m.sp.inst = null;
+  m.sp.blobs.clear();
+  m.sp.parts.clear();
   for (const r of [...m.reads]) r.fail(new Error("stopped"));
   m.reqs.clear();
 }
