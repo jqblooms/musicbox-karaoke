@@ -712,6 +712,7 @@ function mediaLoad(s, o) {
   m.bytesIn = 0;
   m.rangesSent = 0;
   m.diag = "";
+  m.rateAt = 0;
   m.loadAt = performance.now();
   b.ready().then((ok) => {
     if (stream !== s || m.file !== file) return;
@@ -1047,8 +1048,12 @@ function mediaWatch(s) {
   const secs = (performance.now() - (m.loadAt || 0)) / 1000;
   const sw = navigator.serviceWorker && navigator.serviceWorker.controller ? "on" : "off";
   const pct = m.blob && m.info.size ? Math.round(((m.blobGot || 0) * 100) / m.info.size) : null;
+  /* how fast the song is coming (over the last 2 s) */
+  const now = performance.now(), rate = m.rateAt ? ((m.bytesIn || 0) - (m.rateBytes || 0)) / ((now - m.rateAt) / 1000) : 0;
+  m.rateAt = now;
+  m.rateBytes = m.bytesIn || 0;
   m.diag = `${m.blob ? `whole file ${pct}%` : "in pieces"} · service worker ${sw} · ${m.rangesSent || 0} asked · ` +
-    `${Math.round((m.bytesIn || 0) / 1024)} KB in · video ${v.readyState}/${v.networkState}${v.error ? " error " + v.error.code : ""}`;
+    `${Math.round((m.bytesIn || 0) / 1024)} KB in at ${Math.round(rate / 1024)} KB/s · video ${v.readyState}/${v.networkState}${v.error ? " error " + v.error.code : ""}`;
   if (secs > 5) s.msg.textContent = (m.blob ? `Loading the song… ${pct}%` : "Loading the song…") + " (" + m.diag + ")";
   if (m.blob) return;
   if (secs > 15 && !m.bytesIn) return mediaFail(s, "no song data from the phone (" + m.diag + ")");
