@@ -460,6 +460,7 @@ function streamTick(s) {
  * older phone) a canvas draws them with draw.js, adapting its frame rate / detail to a slow TV. */
 const MEDIA_RANGE = 256 * 1024; /* bytes per range request */
 const MEDIA_INFLIGHT = 2; /* range requests at once (per read) */
+const MEDIA_BLOB_MAX = 200 * 1024 * 1024; /* the whole-file fallback: songs up to this size */
 const MEDIA_SEEK = 0.75; /* off the phone by more than this: jump */
 const MEDIA_FPS = 30;
 const MEDIA_W = 1280, MEDIA_H = 720;
@@ -532,9 +533,7 @@ function mediaChannel(s, dc) {
     mediaSend(s, mediaSpritesOk() ? { type: "hello", v: 2, sprites: 1 } : { type: "hello", v: 1 });
     const b = mediaBridge();
     if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
-    b.ready().then((ok) => {
-      if (stream === s && !ok) mediaFail(s, "no Service Worker on this TV");
-    }, () => stream === s && mediaFail(s, "no Service Worker on this TV"));
+    b.ready().then(() => {}, () => {}); /* (no Service Worker: songs come whole instead, see mediaLoad) */
   };
   if (dc.readyState === "open") open();
   else dc.addEventListener("open", open, { once: true });
@@ -562,12 +561,14 @@ function mediaChannel(s, dc) {
   v.addEventListener("ended", () => stream === s && m.file && mediaSend(s, { type: "ended", file: m.file }));
   s.timers.push(setInterval(() => {
     if (stream !== s || !m.file) return;
+    mediaWatch(s);
     const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
     mediaSend(s, {
       type: "stats", file: m.file, t: Math.round(v.currentTime * 1000) / 1000,
       buffered: Math.round(mediaAhead(v) * 1000) / 1000,
       dropped: q ? q.droppedVideoFrames : 0, total: q ? q.totalVideoFrames : 0, playing: !v.paused,
       overlay: m.mode, level: m.mode === "sprites" ? 0 : m.ad.level,
+      loading: v.readyState < 2, diag: m.diag || "",
     });
   }, 2000));
   s.timers.push(setInterval(() => stream === s && mediaFollow(s, false), 500));
@@ -705,13 +706,20 @@ function mediaLoad(s, o) {
   if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
   if (m.info.mime && v.canPlayType && v.canPlayType(m.info.mime.split(";")[0]) === "") return mediaFail(s, "this TV can't play " + m.info.mime);
   s.msg.textContent = "Loading the song…";
+  if (m.blobUrl) URL.revokeObjectURL(m.blobUrl);
+  m.blobUrl = null;
+  m.blob = false;
+  m.bytesIn = 0;
+  m.rangesSent = 0;
+  m.diag = "";
+  m.loadAt = performance.now();
   b.ready().then((ok) => {
     if (stream !== s || m.file !== file) return;
-    if (!ok) return mediaFail(s, "no Service Worker on this TV");
+    if (!ok) return mediaBlob(s); /* no Service Worker on this TV: the whole file, then play it */
     m.url = b.register(file, { size: m.info.size, mime: m.info.mime });
     v.src = m.url;
     v.load();
-  }, () => stream === s && mediaFail(s, "no Service Worker on this TV"));
+  }, () => stream === s && m.file === file && mediaBlob(s));
 }
 
 /* video or not: a file with no picture gets the cover background */
@@ -1030,6 +1038,59 @@ function mediaAhead(v) {
   return 0;
 }
 
+/* Every 2 s while a song is loading: what's happening (on the TV and to the phone's Cast dialog), and the
+ * way out when it's stuck - the whole file instead of the Service Worker's pieces after 12 s, the picture
+ * stream when nothing at all arrives from the phone in 15 s. */
+function mediaWatch(s) {
+  const m = s.media, v = s.video;
+  if (!m.file || !m.info || m.failed || v.readyState >= 2) return void (m.diag = "");
+  const secs = (performance.now() - (m.loadAt || 0)) / 1000;
+  const sw = navigator.serviceWorker && navigator.serviceWorker.controller ? "on" : "off";
+  const pct = m.blob && m.info.size ? Math.round(((m.blobGot || 0) * 100) / m.info.size) : null;
+  m.diag = `${m.blob ? `whole file ${pct}%` : "in pieces"} · service worker ${sw} · ${m.rangesSent || 0} asked · ` +
+    `${Math.round((m.bytesIn || 0) / 1024)} KB in · video ${v.readyState}/${v.networkState}${v.error ? " error " + v.error.code : ""}`;
+  if (secs > 5) s.msg.textContent = (m.blob ? `Loading the song… ${pct}%` : "Loading the song…") + " (" + m.diag + ")";
+  if (m.blob) return;
+  if (secs > 15 && !m.bytesIn) return mediaFail(s, "no song data from the phone (" + m.diag + ")");
+  if (secs > 12) mediaBlob(s);
+}
+
+/* the whole file over the channel into a Blob, then played from memory (no Service Worker needed) */
+async function mediaBlob(s) {
+  const m = s.media, v = s.video, file = m.file, size = m.info ? m.info.size : 0;
+  if (m.blob || m.failed) return;
+  if (!size || size > MEDIA_BLOB_MAX) return mediaFail(s, "the song didn't load (" + (m.diag || "no Service Worker") + ")");
+  m.blob = true;
+  m.blobGot = 0;
+  m.loadAt = performance.now();
+  m.url = null; /* (the Service Worker's attempt out: its errors aren't this song's) */
+  if (v.getAttribute("src")) {
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  }
+  for (const r of [...m.reads]) r.fail(new Error("whole file instead"));
+  const chunks = [];
+  try {
+    const rd = mediaRead(file, 0, size - 1).getReader();
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (stream !== s || m.file !== file) return void rd.cancel().catch(() => {});
+      if (done) break;
+      chunks.push(value);
+      m.blobGot += value.length;
+    }
+  } catch (e) {
+    if (stream === s && m.file === file) mediaFail(s, "the song didn't arrive: " + (e && e.message));
+    return;
+  }
+  if (stream !== s || m.file !== file) return;
+  m.blobUrl = URL.createObjectURL(new Blob(chunks, { type: (m.info.mime || "video/mp4").split(";")[0] }));
+  m.url = m.blobUrl;
+  v.src = m.url;
+  v.load();
+}
+
 /* castmedia.js asks for a piece of a file (for the video's Range request): exactly end-start+1 bytes,
  * fetched from the phone in <= 256 KiB range requests, two at a time, handed on in order */
 function mediaRead(file, start, end) {
@@ -1085,6 +1146,7 @@ function mediaRead(file, start, end) {
       const r = { req: (mediaReq = (mediaReq % 0xffffffff) + 1), start: a, end: b, got: 0, parts: [], read };
       active.push(r);
       m.reqs.set(r.req, r);
+      m.rangesSent = (m.rangesSent || 0) + 1;
       mediaSend(s, { type: "range", req: r.req, file, start: a, end: b });
     }
   };
@@ -1115,6 +1177,7 @@ function mediaBytes(s, buf) {
   const d = new DataView(buf);
   if (d.getUint8(0) === 7) return mediaImgPart(s, d, buf);
   if (d.getUint8(0) !== 6) return;
+  m.bytesIn = (m.bytesIn || 0) + buf.byteLength - 9;
   const r = m.reqs.get(d.getUint32(1));
   if (!r) return; /* (cancelled) */
   r.read.data(r, d.getUint32(5), new Uint8Array(buf.slice(9)));
@@ -1123,6 +1186,7 @@ function mediaBytes(s, buf) {
 /* the end: every read still waiting fails (so the Service Worker's answers end too) */
 function mediaStop(s) {
   const m = s.media;
+  if (m && m.blobUrl) URL.revokeObjectURL(m.blobUrl), (m.blobUrl = null);
   if (!m) return;
   s.media = null;
   cancelAnimationFrame(m.raf);
