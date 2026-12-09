@@ -165,7 +165,7 @@ function streamStart(reply) {
   /* while connecting: what's happening, on the TV (so a failed connection says why) */
   const t0 = Date.now();
   s.timers.push(setInterval(() => {
-    if (stream !== s || s.n.frags > 0) return; /* the picture is coming: nothing to explain */
+    if (stream !== s || s.n.frags > 0 || s.media) return; /* the picture is coming (or the song): nothing to explain */
     const d = s.diag, list = (o) => Object.entries(o).map(([k, n]) => `${n} ${k}`).join(", ") || "none";
     const linked = /^(connected|completed)$/.test(pc.iceConnectionState);
     let text;
@@ -191,6 +191,7 @@ function streamStart(reply) {
   pc.ondatachannel = (e) => {
     s.diag.channels.push(JSON.stringify(e.channel.label));
     if (e.channel.label === "av") streamChannel(s, e.channel);
+    else if (e.channel.label === "media" && !s.media) mediaChannel(s, e.channel);
   };
   /* only one picture and one sound: the karaoke screen behind stops and hides */
   document.body.classList.add("streaming");
@@ -212,6 +213,7 @@ function streamStop() {
   if (!s) return;
   stream = null;
   for (const t of s.timers) clearInterval(t);
+  mediaStop(s);
   try {
     s.dc?.close();
   } catch {}
@@ -398,6 +400,7 @@ function streamPlay(s) {
 /* four times a second: keep close behind the newest video (the live edge) */
 function streamTick(s) {
   streamQuiet();
+  if (s.media) return; /* (media mode: the video follows the phone's clock instead) */
   if (s.ready.size) streamOrder(s);
   const v = s.video, b = v.buffered;
   if (!b.length) return;
@@ -430,6 +433,426 @@ function streamTick(s) {
   }
   /* only the last few seconds are kept (a Chromecast has little memory) */
   if (v.currentTime - b.start(0) > 15 && !s.ops.some((o) => o.remove)) s.ops.push({ remove: [b.start(0), v.currentTime - 10] }), streamPump(s);
+}
+
+/* ------------------------------------------------------------------ media mode (on the Chromecast)
+ * The smoother way: instead of a picture, the phone (ChartDL) sends the song's FILE and this screen
+ * plays it itself in a <video> (the TV's own decoder, normal buffering) and draws the lyrics over it
+ * with draw.js, timed by its own video. The file's bytes come over the same WebRTC link, on a data
+ * channel "media", and reach the <video> through castmedia-sw.js (a Service Worker answering the
+ * video's Range requests; castmedia.js asks this page for the bytes). The phone stays in charge:
+ * it sends its player's position and this video follows it.
+ * Channel "media": text = JSON, binary = file bytes.
+ *   TV -> phone {type: "hello", v: 1} (on open), {type: "range", req, file, start, end} (end inclusive,
+ *     <= 256 KiB), {type: "cancel", req}, {type: "stats", file, t, buffered, dropped, total, playing}
+ *     every 2 s, {type: "error", file, why} (the phone falls back to the picture stream), {type: "ended", file}
+ *   phone -> TV {type: "load", file, size, mime, hasVideo, title, artist, cover, chart, offset, nudge,
+ *     cuts, fileDur}, {type: "clock", file, pos, playing}, {type: "nudge", nudge}, {type: "volume", v},
+ *     {type: "qr", src}, {type: "stop"}, {type: "range-error", req, why}
+ *   binary phone -> TV: [u8 6][u32 BE req][u32 BE offset within the request][<= 16 KB] */
+const MEDIA_RANGE = 256 * 1024; /* bytes per range request */
+const MEDIA_INFLIGHT = 2; /* range requests at once (per read) */
+const MEDIA_SEEK = 0.75; /* off the phone by more than this: jump */
+const MEDIA_FPS = 30;
+const MEDIA_W = 1280, MEDIA_H = 720;
+let mediaReq = 0;
+
+function mediaBridge() {
+  return typeof MbxCastMedia !== "undefined" ? MbxCastMedia : null;
+}
+/* the reader only: the Service Worker itself is registered when a "media" channel opens, never on page
+ * load (a Chromecast that can't take Service Workers must still do the picture stream) */
+if (CAST_RECEIVER && mediaBridge()) {
+  try {
+    MbxCastMedia.setReader(mediaRead);
+  } catch (e) {
+    console.warn("[media]", e);
+  }
+}
+
+/* the phone opened a "media" channel */
+function mediaChannel(s, dc) {
+  s.dc = dc;
+  dc.binaryType = "arraybuffer";
+  const stage = el("div", "media-stage"), bg = el("canvas", "media-bg"), over = el("canvas", "media-over");
+  const qr = el("div", "media-qr"), qrImg = el("img");
+  bg.width = over.width = MEDIA_W;
+  bg.height = over.height = MEDIA_H;
+  bg.hidden = true;
+  qr.hidden = true;
+  qrImg.alt = "";
+  qr.append(qrImg, el("b", "", "Pick songs"));
+  const v = s.video;
+  v.preload = "auto";
+  stage.append(bg, v, over, qr);
+  s.layer.insertBefore(stage, s.msg);
+  const m = (s.media = {
+    dc, stage, bg, over, ctx: over.getContext("2d"), qr, qrImg,
+    file: null, url: null, info: null, song: null, st: { alpha: 0, alphaTarget: 0 },
+    clock: null, lastSeek: 0, dirty: true, drawnT: -1, drawnAt: 0, raf: 0, cover: null,
+    reqs: new Map(), reads: new Set(), failed: false,
+  });
+  s.msg.textContent = "Starting…";
+  const open = () => {
+    if (stream !== s) return;
+    mediaSend(s, { type: "hello", v: 1 });
+    const b = mediaBridge();
+    if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
+    b.ready().then((ok) => {
+      if (stream === s && !ok) mediaFail(s, "no Service Worker on this TV");
+    }, () => stream === s && mediaFail(s, "no Service Worker on this TV"));
+  };
+  if (dc.readyState === "open") open();
+  else dc.addEventListener("open", open, { once: true });
+  dc.onmessage = (e) => {
+    if (stream !== s) return;
+    try {
+      if (typeof e.data === "string") mediaMessage(s, JSON.parse(e.data));
+      else mediaBytes(s, e.data);
+    } catch (err) {
+      console.warn("[media]", err);
+    }
+  };
+  dc.onclose = () => stream === s && streamStop();
+  v.addEventListener("loadedmetadata", () => stream === s && (mediaLook(s), mediaFollow(s, true)));
+  v.addEventListener("playing", () => stream === s && ((s.msg.textContent = ""), (s.tap.hidden = true)));
+  v.addEventListener("seeked", () => (m.dirty = true));
+  v.addEventListener("error", () => {
+    if (stream !== s || !m.url || v.getAttribute("src") !== m.url) return; /* (a src being taken away) */
+    const err = v.error;
+    mediaFail(s, `the TV can't play it (${m.info?.mime || "?"}): ${err ? err.code + " " + (err.message || "") : "error"}`.trim());
+  });
+  v.addEventListener("ended", () => stream === s && m.file && mediaSend(s, { type: "ended", file: m.file }));
+  s.timers.push(setInterval(() => {
+    if (stream !== s || !m.file) return;
+    const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+    mediaSend(s, {
+      type: "stats", file: m.file, t: Math.round(v.currentTime * 1000) / 1000,
+      buffered: Math.round(mediaAhead(v) * 1000) / 1000,
+      dropped: q ? q.droppedVideoFrames : 0, total: q ? q.totalVideoFrames : 0, playing: !v.paused,
+    });
+  }, 2000));
+  s.timers.push(setInterval(() => stream === s && mediaFollow(s, false), 500));
+  const frame = (now) => {
+    if (stream !== s) return;
+    m.raf = requestAnimationFrame(frame);
+    if (now - m.drawnAt < 1000 / MEDIA_FPS - 4) return;
+    mediaDraw(s, now);
+  };
+  m.raf = requestAnimationFrame(frame);
+}
+
+function mediaSend(s, o) {
+  try {
+    if (s.dc && s.dc.readyState === "open") s.dc.send(JSON.stringify(o));
+  } catch {}
+}
+
+/* this TV can't do it: the phone goes back to the picture stream */
+function mediaFail(s, why) {
+  const m = s.media;
+  if (!m || m.failed) return;
+  m.failed = true;
+  console.warn("[media]", why);
+  s.msg.textContent = "Switching to the picture stream…";
+  mediaSend(s, { type: "error", file: m.file, why });
+}
+
+function mediaMessage(s, o) {
+  const m = s.media, v = s.video;
+  if (!o || typeof o !== "object") return;
+  switch (o.type) {
+    case "load":
+      return mediaLoad(s, o);
+    case "clock": {
+      if (o.file != null && o.file !== m.file) return;
+      /* a jump / play / pause on the phone is followed at once; the regular ticks wait for a jump to load */
+      const p = m.clock, now = performance.now(), pos = +o.pos || 0, playing = !!o.playing;
+      const jump = !p || p.playing !== playing || Math.abs(p.pos + (p.playing ? (now - p.at) / 1000 : 0) - pos) > 1;
+      m.clock = { pos, playing, at: now };
+      return mediaFollow(s, jump);
+    }
+    case "nudge":
+      if (m.info) m.info.nudge = +o.nudge || 0;
+      m.dirty = true;
+      return;
+    case "volume":
+      v.volume = Math.max(0, Math.min(1, +o.v || 0));
+      return;
+    case "qr":
+      if (!o.src) return void (m.qr.hidden = true);
+      m.qrImg.onload = () => stream === s && (m.qr.hidden = false);
+      m.qrImg.onerror = () => (m.qr.hidden = true);
+      m.qrImg.src = String(o.src);
+      return;
+    case "range-error": {
+      const r = m.reqs.get(o.req);
+      if (r) r.read.fail(new Error("phone: " + (o.why || "can't read the file")));
+      return;
+    }
+    case "stop":
+      return streamStop();
+  }
+}
+
+/* a song: the file into the <video>, the chart for the lyrics */
+function mediaLoad(s, o) {
+  const m = s.media, v = s.video, b = mediaBridge();
+  const file = String(o.file || "");
+  m.info = {
+    mime: String(o.mime || ""), size: +o.size || 0, hasVideo: o.hasVideo !== false,
+    title: String(o.title || ""), artist: String(o.artist || ""), cover: o.cover ? String(o.cover) : null,
+    offset: +o.offset || 0, nudge: +o.nudge || 0, fileDur: +o.fileDur || 0,
+    cuts: Array.isArray(o.cuts) ? o.cuts.filter((c) => Array.isArray(c) && c.length >= 2).map((c) => [+c[0], +c[1]]).sort((a, b) => a[0] - b[0]) : [],
+  };
+  try {
+    m.song = o.chart ? MbxChart.parse(String(o.chart)) : null;
+    if (m.song && !(m.song.tracks && m.song.tracks.length)) m.song = null;
+  } catch (e) {
+    console.warn("[media] chart", e);
+    m.song = null;
+  }
+  m.st = { alpha: 0, alphaTarget: 0 };
+  m.dirty = true;
+  m.clock = null;
+  m.file = file;
+  m.failed = false;
+  /* the old file out of the <video> first, so its failing reads aren't taken for this song's error */
+  m.url = null;
+  if (v.getAttribute("src")) {
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  }
+  for (const r of [...m.reads]) r.fail(new Error("another song")); /* (the old file's reads) */
+  mediaBackground(s);
+  if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
+  if (m.info.mime && v.canPlayType && v.canPlayType(m.info.mime.split(";")[0]) === "") return mediaFail(s, "this TV can't play " + m.info.mime);
+  s.msg.textContent = "Loading the song…";
+  b.ready().then((ok) => {
+    if (stream !== s || m.file !== file) return;
+    if (!ok) return mediaFail(s, "no Service Worker on this TV");
+    m.url = b.register(file, { size: m.info.size, mime: m.info.mime });
+    v.src = m.url;
+    v.load();
+  }, () => stream === s && mediaFail(s, "no Service Worker on this TV"));
+}
+
+/* video or not: a file with no picture gets the cover background */
+function mediaLook(s) {
+  const m = s.media, v = s.video;
+  const pic = m.info ? m.info.hasVideo && !(v.readyState >= 1 && !v.videoWidth) : true;
+  m.bg.hidden = pic;
+  v.style.visibility = pic ? "" : "hidden";
+}
+
+/* the background for a song with no picture: drawn once (no per-frame filters - a Chromecast is slow) */
+function mediaBackground(s) {
+  const m = s.media, info = m.info, g = m.bg.getContext("2d"), W = MEDIA_W, H = MEDIA_H;
+  mediaLook(s);
+  const paint = (img) => {
+    if (stream !== s || m.info !== info) return;
+    g.globalAlpha = 1;
+    g.filter = "none";
+    g.fillStyle = "#000";
+    g.fillRect(0, 0, W, H);
+    const iw = img ? img.naturalWidth : 0, ih = img ? img.naturalHeight : 0;
+    if (iw && ih) {
+      /* blurred by drawing it tiny and scaling it back up */
+      const t = document.createElement("canvas");
+      t.width = 32;
+      t.height = 18;
+      const tg = t.getContext("2d"), k = Math.max(32 / iw, 18 / ih);
+      tg.drawImage(img, (32 - iw * k) / 2, (18 - ih * k) / 2, iw * k, ih * k);
+      g.imageSmoothingEnabled = true;
+      g.drawImage(t, -40, -40, W + 80, H + 80);
+      g.fillStyle = "rgba(0,0,0,0.55)";
+      g.fillRect(0, 0, W, H);
+      const c = Math.min(260 / iw, 260 / ih);
+      g.drawImage(img, 80 + (260 - iw * c) / 2, 250 + (260 - ih * c) / 2, iw * c, ih * c);
+    } else {
+      const gr = g.createLinearGradient(0, 0, W, H);
+      gr.addColorStop(0, "#1a1033");
+      gr.addColorStop(1, "#08303a");
+      g.fillStyle = gr;
+      g.fillRect(0, 0, W, H);
+    }
+    const x = iw ? 380 : 80;
+    g.fillStyle = "#fff";
+    g.font = 'bold 44px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    g.fillText(info.title, x, 360, W - 600);
+    g.font = '32px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    g.fillStyle = "rgba(255,255,255,0.8)";
+    g.fillText(info.artist, x, 410, W - 600);
+  };
+  if (!info) return;
+  paint(null);
+  if (info.cover && /^(https:|data:image\/)/.test(info.cover)) {
+    const img = new Image();
+    img.onload = () => paint(img);
+    img.src = info.cover;
+  }
+}
+
+/* the lyrics over the video, at most MEDIA_FPS a second and only when something changed */
+function mediaDraw(s, now) {
+  const m = s.media, v = s.video, g = m.ctx, info = m.info;
+  const t = v.currentTime || 0;
+  const moving = !!m.song && (t !== m.drawnT || m.st.alpha !== m.st.alphaTarget);
+  if (!m.dirty && !moving) return;
+  m.dirty = false;
+  m.drawnT = t;
+  m.drawnAt = now;
+  g.clearRect(0, 0, MEDIA_W, MEDIA_H);
+  if (!m.song || !info) return;
+  const vt = mediaVideoTime(info.cuts, t);
+  try {
+    MbxDraw.render(g, {
+      song: m.song, offset: info.offset - info.nudge, t: vt - info.offset + info.nudge,
+      dur: info.fileDur > 0 ? mediaVideoTime(info.cuts, info.fileDur) : 0,
+      W: MEDIA_W, H: MEDIA_H, u: Math.max(MEDIA_H / 1080, 0.4), lift: 0, notes: true, map: true, st: m.st, bg: null,
+    });
+  } catch (e) {
+    console.warn("[media] draw", e);
+  }
+}
+
+/* the file's time -> the original video's time (SponsorBlock cuts added back), as studio.js does */
+function mediaVideoTime(cuts, f) {
+  let x = f;
+  for (const [a, b] of cuts) if (a <= x) x += b - a; else break;
+  return x;
+}
+
+/* follow the phone's player: play / pause with it, jump only when well off (never a different speed) */
+function mediaFollow(s, fromPhone) {
+  const m = s.media, v = s.video, c = m.clock;
+  if (!c || !m.url || v.readyState < 1) return;
+  const now = performance.now();
+  let want = c.pos + (c.playing ? (now - c.at) / 1000 : 0);
+  if (isFinite(v.duration) && v.duration > 0) want = Math.min(want, Math.max(0, v.duration - 0.05));
+  /* (while a jump is loading the video stands still: give it time rather than jumping again and again) */
+  const settle = fromPhone ? 600 : v.readyState >= 3 ? 1000 : 3000;
+  if (Math.abs(v.currentTime - want) > MEDIA_SEEK && !v.seeking && now - m.lastSeek > settle) {
+    v.currentTime = Math.max(0, want);
+    m.lastSeek = now;
+    m.dirty = true;
+  }
+  if (c.playing && v.paused && !v.ended) mediaPlay(s);
+  else if (!c.playing && !v.paused) v.pause();
+}
+
+function mediaPlay(s) {
+  const p = s.video.play();
+  if (p) p.catch(() => {
+    /* a desktop test browser wants a click first */
+    if (STREAM_TEST && stream === s) s.tap.hidden = false;
+  });
+}
+
+function mediaAhead(v) {
+  const b = v.buffered, t = v.currentTime;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.1 && t <= b.end(i)) return Math.max(0, b.end(i) - t);
+  return 0;
+}
+
+/* castmedia.js asks for a piece of a file (for the video's Range request): exactly end-start+1 bytes,
+ * fetched from the phone in <= 256 KiB range requests, two at a time, handed on in order */
+function mediaRead(file, start, end) {
+  const s = stream, m = s && s.media;
+  if (!m || !s.dc || s.dc.readyState !== "open") return new ReadableStream({ start: (c) => c.error(new Error("not connected to the phone")) });
+  let ctl = null, next = start, done = false;
+  const active = [];
+  const read = {
+    fail(err) {
+      if (done) return;
+      finish();
+      try {
+        ctl.error(err);
+      } catch {}
+    },
+    data(r, off, u8) {
+      if (done || stream !== s) return;
+      if (off !== r.got) {
+        if (off < r.got) return; /* (again) */
+        return read.fail(new Error("bytes missing from the phone"));
+      }
+      r.got += u8.length;
+      if (r.got > r.end - r.start + 1) return read.fail(new Error("too many bytes from the phone"));
+      if (active[0] === r) ctl.enqueue(u8);
+      else r.parts.push(u8);
+      /* the first request done: the next one's waiting bytes go on, and more are asked for */
+      while (active.length && active[0].got === active[0].end - active[0].start + 1) {
+        m.reqs.delete(active.shift().req);
+        if (active[0]) for (const p of active[0].parts.splice(0)) ctl.enqueue(p);
+      }
+      if (!active.length && next > end) {
+        finish();
+        try {
+          ctl.close();
+        } catch {}
+        return;
+      }
+      issue();
+    },
+  };
+  const finish = () => {
+    done = true;
+    m.reads.delete(read);
+    for (const r of active.splice(0)) {
+      m.reqs.delete(r.req);
+      mediaSend(s, { type: "cancel", req: r.req });
+    }
+  };
+  const issue = () => {
+    while (!done && stream === s && active.length < MEDIA_INFLIGHT && next <= end && (!active.length || ctl.desiredSize > 0)) {
+      const a = next, b = Math.min(end, a + MEDIA_RANGE - 1);
+      next = b + 1;
+      const r = { req: (mediaReq = (mediaReq % 0xffffffff) + 1), start: a, end: b, got: 0, parts: [], read };
+      active.push(r);
+      m.reqs.set(r.req, r);
+      mediaSend(s, { type: "range", req: r.req, file, start: a, end: b });
+    }
+  };
+  m.reads.add(read);
+  return new ReadableStream({
+    start(c) {
+      ctl = c;
+      if (!(end >= start)) {
+        done = true;
+        m.reads.delete(read);
+        return c.close();
+      }
+      issue();
+    },
+    pull() {
+      issue();
+    },
+    cancel() {
+      if (!done) finish();
+    },
+  }, { highWaterMark: 2 * MEDIA_RANGE, size: (c) => c.byteLength });
+}
+
+/* binary from the phone: [6][u32 req][u32 offset][bytes] */
+function mediaBytes(s, buf) {
+  const m = s.media;
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 9) return;
+  const d = new DataView(buf);
+  if (d.getUint8(0) !== 6) return;
+  const r = m.reqs.get(d.getUint32(1));
+  if (!r) return; /* (cancelled) */
+  r.read.data(r, d.getUint32(5), new Uint8Array(buf.slice(9)));
+}
+
+/* the end: every read still waiting fails (so the Service Worker's answers end too) */
+function mediaStop(s) {
+  const m = s.media;
+  if (!m) return;
+  s.media = null;
+  cancelAnimationFrame(m.raf);
+  for (const r of [...m.reads]) r.fail(new Error("stopped"));
+  m.reqs.clear();
 }
 
 /* the test relay (development): the same messages as Cast, over a WebSocket */
