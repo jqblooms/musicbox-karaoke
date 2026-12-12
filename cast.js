@@ -67,6 +67,8 @@ function castWhenHosted() {
 async function castReceived(ctx, sender, m) {
   if (typeof m === "string") m = JSON.parse(m);
   if (m && /^(stream-offer|stream-stop|ice)$/.test(m.type)) return streamSignal(m, (o) => ctx.sendCustomMessage(CAST_NS, sender, o));
+  if (m && m.type === "media-direct") return void castMedia((o) => ctx.sendCustomMessage(CAST_NS, sender, o));
+  if (m && m.type === "m") return void (stream && stream.castDc && stream.castDc.deliver(m.d));
   if (!m || m.type !== "unlock" || stream) return; /* (streaming from a phone: this screen doesn't host) */
   if (!keyBytes) {
     const raw = b64url.dec(String(m.k || ""));
@@ -136,8 +138,8 @@ async function streamSignal(m, reply) {
   }
 }
 
-function streamStart(reply) {
-  const pc = new RTCPeerConnection({ iceServers: STREAM_ICE });
+function streamStart(reply, noPc) {
+  const pc = noPc ? null : new RTCPeerConnection({ iceServers: STREAM_ICE });
   const layer = el("div", "stream-layer"), video = el("video"), msg = el("div", "stream-msg", "Connecting to the phone…");
   const tap = el("button", "btn blue stream-tap", "Tap to start");
   video.playsInline = true;
@@ -154,7 +156,7 @@ function streamStart(reply) {
   };
   stream = s;
   window.mbxStream = s; /* (for tests) */
-  pc.onicecandidate = (e) => {
+  if (pc) pc.onicecandidate = (e) => {
     const c = e.candidate;
     if (c && c.candidate) {
       const typ = (/ typ (\w+)/.exec(c.candidate) || [])[1] || "?";
@@ -165,7 +167,7 @@ function streamStart(reply) {
   /* while connecting: what's happening, on the TV (so a failed connection says why) */
   const t0 = Date.now();
   s.timers.push(setInterval(() => {
-    if (stream !== s || s.n.frags > 0 || s.media) return; /* the picture is coming (or the song): nothing to explain */
+    if (stream !== s || s.n.frags > 0 || s.media || !pc) return; /* the picture is coming (or the song): nothing to explain */
     const d = s.diag, list = (o) => Object.entries(o).map(([k, n]) => `${n} ${k}`).join(", ") || "none";
     const linked = /^(connected|completed)$/.test(pc.iceConnectionState);
     let text;
@@ -187,8 +189,8 @@ function streamStart(reply) {
     msg.textContent = text;
   }, 500));
   const gone = () => stream === s && /^(failed|closed)$/.test(pc.connectionState || pc.iceConnectionState) && streamStop();
-  pc.onconnectionstatechange = pc.oniceconnectionstatechange = gone;
-  pc.ondatachannel = (e) => {
+  if (pc) pc.onconnectionstatechange = pc.oniceconnectionstatechange = gone;
+  if (pc) pc.ondatachannel = (e) => {
     s.diag.channels.push(JSON.stringify(e.channel.label));
     if (e.channel.label === "av") streamChannel(s, e.channel);
     else if (e.channel.label === "media" && !s.media) mediaChannel(s, e.channel);
@@ -218,7 +220,7 @@ function streamStop() {
     s.dc?.close();
   } catch {}
   try {
-    s.pc.close();
+    s.pc?.close();
   } catch {}
   s.video.pause();
   s.video.removeAttribute("src");
@@ -251,6 +253,33 @@ function streamChannel(s, dc) {
       dropped: q ? q.droppedVideoFrames : 0, total: q ? q.totalVideoFrames : 0, seeks: s.n.seeks,
     });
   }, 2000));
+}
+
+/* Media mode over the Cast connection itself, for when WebRTC can't connect the phone and this TV: a
+ * stand-in data channel that carries the same JSON messages as {type: "m", d: "<json>"} Cast messages.
+ * Text only (no sprites, no song bytes): the song comes from the phone's own web server ("direct" in load). */
+function castMedia(reply) {
+  streamStop();
+  const s = streamStart(reply, true);
+  const dc = {
+    label: "media", readyState: "open", binaryType: "arraybuffer", onmessage: null, onclose: null, cast: true,
+    send(d) {
+      if (typeof d !== "string") throw new Error("binary over the Cast connection");
+      reply({ type: "m", d });
+    },
+    close() {
+      if (dc.readyState === "closed") return;
+      dc.readyState = "closed";
+      if (dc.onclose) dc.onclose();
+    },
+    addEventListener() {},
+    deliver(d) {
+      if (dc.readyState === "open" && dc.onmessage) dc.onmessage({ data: String(d) });
+    },
+  };
+  s.castDc = dc;
+  s.diag.channels.push('"media" (over Cast)');
+  mediaChannel(s, dc);
 }
 
 function streamSend(s, o) {
@@ -530,7 +559,7 @@ function mediaChannel(s, dc) {
   s.msg.textContent = "Starting…";
   const open = () => {
     if (stream !== s) return;
-    mediaSend(s, mediaSpritesOk() ? { type: "hello", v: 2, sprites: 1 } : { type: "hello", v: 1 });
+    mediaSend(s, mediaSpritesOk() && !dc.cast ? { type: "hello", v: 2, sprites: 1, direct: 1 } : { type: "hello", v: 1, direct: 1 });
     const b = mediaBridge();
     if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
     b.ready().then(() => {}, () => {}); /* (no Service Worker: songs come whole instead, see mediaLoad) */
@@ -555,6 +584,7 @@ function mediaChannel(s, dc) {
     v.addEventListener(ev, () => stream === s && s.media === m && mediaSync(s, ev === "seeked" || ev === "seeking"));
   v.addEventListener("error", () => {
     if (stream !== s || !m.url || v.getAttribute("src") !== m.url) return; /* (a src being taken away) */
+    if (m.via === "direct") return mediaIndirect(s, "the TV's player refused the phone's address: " + (v.error ? v.error.code : "?"));
     const err = v.error;
     mediaFail(s, `the TV can't play it (${m.info?.mime || "?"}): ${err ? err.code + " " + (err.message || "") : "error"}`.trim());
   });
@@ -672,6 +702,9 @@ function mediaLoad(s, o) {
     offset: +o.offset || 0, nudge: +o.nudge || 0, fileDur: +o.fileDur || 0,
     cuts: Array.isArray(o.cuts) ? o.cuts.filter((c) => Array.isArray(c) && c.length >= 2).map((c) => [+c[0], +c[1]]).sort((a, b) => a[0] - b[0]) : [],
   };
+  /* the phone's own web server for this song (newer phones): played straight from there */
+  m.direct = typeof o.direct === "string" && /^https?:\/\//.test(o.direct) ? o.direct : null;
+  m.via = "";
   try {
     m.song = o.chart ? MbxChart.parse(String(o.chart)) : null;
     if (m.song && !(m.song.tracks && m.song.tracks.length)) m.song = null;
@@ -703,7 +736,7 @@ function mediaLoad(s, o) {
   }
   for (const r of [...m.reads]) r.fail(new Error("another song")); /* (the old file's reads) */
   mediaBackground(s);
-  if (!b) return mediaFail(s, "this TV's page has no castmedia.js");
+  if (!b && !m.direct) return mediaFail(s, "this TV's page has no castmedia.js");
   if (m.info.mime && v.canPlayType && v.canPlayType(m.info.mime.split(";")[0]) === "") return mediaFail(s, "this TV can't play " + m.info.mime);
   s.msg.textContent = "Loading the song…";
   if (m.blobUrl) URL.revokeObjectURL(m.blobUrl);
@@ -714,6 +747,15 @@ function mediaLoad(s, o) {
   m.diag = "";
   m.rateAt = 0;
   m.loadAt = performance.now();
+  if (m.direct) {
+    /* straight from the phone's web server: the TV's player reads ahead and seeks by itself */
+    m.via = "direct";
+    m.url = m.direct;
+    v.src = m.url;
+    v.load();
+    return;
+  }
+  m.via = "channel";
   b.ready().then((ok) => {
     if (stream !== s || m.file !== file) return;
     if (!ok) return mediaBlob(s); /* no Service Worker on this TV: the whole file, then play it */
@@ -721,6 +763,87 @@ function mediaLoad(s, o) {
     v.src = m.url;
     v.load();
   }, () => stream === s && m.file === file && mediaBlob(s));
+}
+
+/* The TV's player couldn't use the phone's address itself (e.g. it won't load http media in this page).
+ * If this page can still fetch it, the bytes come that way (Service Worker, or the whole file); if not,
+ * over the WebRTC channel as before (when there is one). */
+async function mediaIndirect(s, why) {
+  const m = s.media, v = s.video, file = m.file, b = mediaBridge();
+  if (!m || m.via !== "direct" || m.failed) return;
+  console.warn("[media]", why);
+  m.via = "probing";
+  m.url = null;
+  if (v.getAttribute("src")) {
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  }
+  let ok = false;
+  try {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 5000);
+    const r = await fetch(m.direct, { headers: { Range: "bytes=0-0" }, signal: ac.signal, cache: "no-store" });
+    clearTimeout(t);
+    ok = r.ok;
+    r.body && r.body.cancel().catch(() => {});
+  } catch {}
+  if (stream !== s || s.media !== m || m.file !== file) return;
+  if (!ok && !(s.dc && !s.dc.cast)) return mediaFail(s, why + "; this TV can't reach the phone's address either");
+  m.via = ok ? "fetch" : "channel";
+  m.diag = m.via === "fetch" ? "phone's address, fetched" : "phone's address unreachable: over WebRTC";
+  m.loadAt = performance.now();
+  if (!b) return mediaBlob(s);
+  b.ready().then((ready) => {
+    if (stream !== s || m.file !== file || m.failed) return;
+    if (!ready) return mediaBlob(s);
+    m.url = b.register(file, { size: m.info.size, mime: m.info.mime });
+    v.src = m.url;
+    v.load();
+  }, () => stream === s && m.file === file && mediaBlob(s));
+}
+
+/* exactly end-start+1 bytes of the song from the phone's web server */
+function mediaReadDirect(s, m, start, end) {
+  const ac = new AbortController();
+  let rd = null, skip = 0, left = end - start + 1;
+  return new ReadableStream({
+    async start(c) {
+      try {
+        const r = await fetch(m.direct, { headers: { Range: `bytes=${start}-${end}` }, signal: ac.signal, cache: "no-store" });
+        if (!r.ok || !r.body) throw new Error("phone's server: HTTP " + r.status);
+        skip = r.status === 206 ? 0 : start; /* (a server that ignored Range) */
+        rd = r.body.getReader();
+      } catch (e) {
+        c.error(e);
+      }
+    },
+    async pull(c) {
+      if (!rd) return;
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) return left > 0 ? c.error(new Error("the phone's file ended early")) : c.close();
+        let u8 = value;
+        if (skip) {
+          const n = Math.min(skip, u8.length);
+          skip -= n;
+          u8 = u8.subarray(n);
+        }
+        if (u8.length > left) u8 = u8.subarray(0, left);
+        if (!u8.length) continue;
+        left -= u8.length;
+        m.bytesIn = (m.bytesIn || 0) + u8.length;
+        c.enqueue(u8);
+        if (!left) {
+          rd.cancel().catch(() => {});
+          return c.close();
+        }
+        return;
+      }
+    },
+    cancel() {
+      ac.abort();
+    },
+  });
 }
 
 /* video or not: a file with no picture gets the cover background */
@@ -1052,6 +1175,13 @@ function mediaWatch(s) {
   const now = performance.now(), rate = m.rateAt ? ((m.bytesIn || 0) - (m.rateBytes || 0)) / ((now - m.rateAt) / 1000) : 0;
   m.rateAt = now;
   m.rateBytes = m.bytesIn || 0;
+  if (m.via === "direct" || m.via === "probing") {
+    m.diag = `straight from the phone · video ${v.readyState}/${v.networkState}${v.error ? " error " + v.error.code : ""}`;
+    if (secs > 5) s.msg.textContent = "Loading the song… (" + m.diag + ")";
+    /* nothing playable from the phone's address in 6 s: the other ways */
+    if (m.via === "direct" && secs > 6 && v.readyState < 1) mediaIndirect(s, "the phone's address gave nothing in 6 s");
+    return;
+  }
   m.diag = `${m.blob ? `whole file ${pct}%` : "in pieces"} · service worker ${sw} · ${m.rangesSent || 0} asked · ` +
     `${Math.round((m.bytesIn || 0) / 1024)} KB in at ${Math.round(rate / 1024)} KB/s · video ${v.readyState}/${v.networkState}${v.error ? " error " + v.error.code : ""}`;
   if (secs > 5) s.msg.textContent = (m.blob ? `Loading the song… ${pct}%` : "Loading the song…") + " (" + m.diag + ")";
@@ -1100,6 +1230,7 @@ async function mediaBlob(s) {
  * fetched from the phone in <= 256 KiB range requests, two at a time, handed on in order */
 function mediaRead(file, start, end) {
   const s = stream, m = s && s.media;
+  if (m && m.direct && m.via === "fetch" && file === m.file) return mediaReadDirect(s, m, start, end);
   if (!m || !s.dc || s.dc.readyState !== "open") return new ReadableStream({ start: (c) => c.error(new Error("not connected to the phone")) });
   let ctl = null, next = start, done = false;
   const active = [];
